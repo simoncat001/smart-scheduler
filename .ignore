@@ -1,4 +1,5 @@
 # Search exclusions also apply when this directory is not a Git repository.
+.codegraph/
 **/.venv/
 **/node_modules/
 **/__pycache__/

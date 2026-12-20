@@ -2,6 +2,22 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 const helpers = await import("../src/workflow-monitor.js").catch(() => ({}));
+
+test("a queued resource request is distinct from execution and upload", () => {
+  assert.equal(helpers.workflowStateLabel("retry_wait", "data_parse", 2), "等待解析重试");
+  for (const type of ["instrument_task", "data_upload", "data_collect"]) {
+    assert.equal(helpers.workflowStateLabel("waiting_resource", type, 2, "collection"), "等待设备");
+  }
+});
+
+test("business start labels require running and preserve acceptance as receipt only", () => {
+  for (const [type, label] of [["instrument_task", "实验开始"], ["data_collect", "数据采集开始"], ["data_parse", "数据解析开始"]]) {
+    assert.equal(helpers.workflowStateLabel("accepted", type, 2), "已接收");
+    assert.equal(helpers.workflowStateLabel("queued", type, 2), "已排队");
+    assert.equal(helpers.workflowStateLabel("running", type, 2), label);
+    assert.equal(helpers.workflowStateLabel("running", type, 1), "进行中");
+  }
+});
 const runtime = () => ({ run_id: "run-1", workflow_version_id: "version-1", status: "running",
 graph: { schema_version: 1, nodes: [
   { id: "xrd-a", type: "data_upload", label: "XRD A", config: { instrument_code: "xrd" }, inputs: {}, outputs: {} },
@@ -21,16 +37,15 @@ test("same-type instances retain separate ownership and results", () => {
   assert.equal(monitor.nodes[0].outputs.result.sample, "A");
   assert.equal(monitor.nodes[1].statusLabel, "待上传");
   assert.deepEqual(monitor.nodes[1].outputs, {});
-  assert.equal(monitor.nodes[2].statusLabel, "待预测开始");
+  assert.equal(monitor.nodes[2].title, "MAT");
+  assert.equal(monitor.nodes[2].statusLabel, "等待依赖");
   assert.equal(monitor.links[0].source, "xrd-a");
 });
 
 test("all parallel characterization nodes waiting for dependencies or acceptance remain pending upload", () => {
   for (const status of ["waiting_dependencies", "queued", "accepted"]) {
     assert.equal(helpers.workflowStateLabel(status, "data_upload"), "待上传");
-    assert.equal(helpers.workflowStateLabel(status, "model_inference"), "待预测开始");
   }
-  assert.equal(helpers.workflowStateLabel("running", "model_inference"), "预测中");
   assert.equal(helpers.workflowStateLabel("needs_attention", "data_upload"), "需处理");
   assert.equal(helpers.workflowStateLabel("waiting_approval", "manual_approval"), "待审批");
 });
@@ -53,5 +68,7 @@ test("operator controls only expose dispatched executor attempts or manual appro
   assert.deepEqual(helpers.availableNodeOperations({ rawStatus: "waiting_dependencies", attempt: 0, type: "data_upload", definition: { executor: { kind: "device" } } }), []);
   assert.deepEqual(helpers.availableNodeOperations({ rawStatus: "waiting_approval", attempt: 0, type: "manual_approval", definition: { executor: null } }), ["approve"]);
   assert.deepEqual(helpers.availableNodeOperations({ rawStatus: "needs_attention", attempt: 1, type: "data_upload", definition: { executor: { kind: "device" }, retry_policy: { max_attempts: 1 } } }), ["cancel"]);
-  assert.deepEqual(helpers.availableNodeOperations({ rawStatus: "needs_attention", attempt: 1, type: "model_inference", definition: { executor: { kind: "compute" }, retry_policy: { max_attempts: 2 } } }), ["retry", "cancel"]);
+  const dispatchedCompute = { rawStatus: "needs_attention", attempt: 1, definition: { executor: { kind: "compute" }, retry_policy: { max_attempts: 2 } } };
+  assert.deepEqual(helpers.availableNodeOperations({ ...dispatchedCompute, type: "data_parse" }), ["retry", "cancel"]);
+  assert.deepEqual(helpers.availableNodeOperations({ ...dispatchedCompute, type: "model_inference" }), []);
 });

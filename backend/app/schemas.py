@@ -197,7 +197,7 @@ class ExecutionRead(BaseModel):
     feedback_observation: dict[str, Any]
     feedback_snapshot: ExecutionFeedbackSnapshotRead | None = None
     instrument_states: list[ExecutionInstrumentStateRead] = Field(default_factory=list)
-    model_inference: ModelInferenceRead | None = None
+    model_inference: ModelInferenceRead | None = Field(default=None, description="Historical inference record")
     workflow_runtime: dict[str, Any] | None = None
     note: str
     created_at: datetime
@@ -382,6 +382,7 @@ class ExecutionProgressRead(BaseModel):
 
 
 class DataPackageIngestRead(BaseModel):
+    context_revision: int
     data_package: DataPackageAckRead
     round_completed: bool
     missing_steps: list[dict[str, Any]]
@@ -392,12 +393,13 @@ class ClosedLoopRunRead(BaseModel):
     campaign: CampaignRead | None
     execution: ExecutionRead
     data_packages: list[DataPackageRead]
-    recommendations: list[RecommendationRead]
+    recommendations: list[RecommendationRead] = Field(description="Historical recommendations for the schedule")
     events: list[ClosedLoopEventRead]
 
 
 class EdgeContextRead(BaseModel):
     context_version: int = 1
+    run_context: dict[str, Any]
     campaign_id: str | None
     task_id: str
     run_id: str

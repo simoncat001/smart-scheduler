@@ -17,11 +17,27 @@ from app.workflows.models import (
 from app.workflows.registry import (
     schemas_compatible, validate_node_type, validate_schema, validate_value,
 )
-from app.workflows.schemas import WorkflowGraph
+from app.workflows.schemas import DraftGraph, WorkflowGraph
 
 
 class WorkflowValidationError(DomainError, ValueError):
     pass
+
+
+RETIRED_MODEL_NODE_TYPE = "model_inference"
+RETIRED_MODEL_NODE_ERROR = (
+    "外部模型推理节点（model_inference）及决策配置（decision_node_id）已停用。"
+    "请从编排中移除这些配置并发布新版本。"
+)
+
+
+def contains_retired_model_node(graph: WorkflowGraph) -> bool:
+    return graph.decision_node_id is not None or any(node.type == RETIRED_MODEL_NODE_TYPE for node in graph.nodes)
+
+
+def reject_retired_model_graph(graph: WorkflowGraph) -> None:
+    if contains_retired_model_node(graph):
+        raise WorkflowValidationError(RETIRED_MODEL_NODE_ERROR)
 
 
 def canonical_json(value) -> str:
@@ -41,7 +57,14 @@ def semantic_digest(graph: WorkflowGraph) -> str:
 
 def validate_graph(graph: WorkflowGraph, resources: dict | None = None) -> None:
     # Accept the old argument without depending on resource registration.
+    reject_retired_model_graph(graph)
     try:
+        if not graph.nodes:
+            raise ValueError("流程至少需要一个节点")
+        if graph.messaging_version == 1 and any(node.type == "data_collect" for node in graph.nodes):
+            raise ValueError("data_collect requires messaging_version 2")
+        if any(node.completion_policy and (graph.messaging_version != 2 or node.type not in {"instrument_task", "data_parse"}) for node in graph.nodes):
+            raise ValueError("collection completion requires V2 experiment/parser nodes")
         _validate_graph(graph)
     except WorkflowValidationError:
         raise
@@ -135,11 +158,6 @@ def _validate_graph(graph: WorkflowGraph) -> None:
         raise ValueError("duplicate node ID")
     if graph.positions.keys() - nodes.keys():
         raise ValueError("position references an unknown node endpoint")
-    if graph.decision_node_id is not None:
-        decision = nodes.get(graph.decision_node_id)
-        if decision is None or decision.type != "model_inference":
-            raise ValueError("decision_node_id must reference a model_inference node")
-
     dag = nx.DiGraph()
     dag.add_nodes_from(nodes)
     edges = set()
@@ -225,14 +243,19 @@ class DefinitionService:
             select(WorkflowDefinition).where(WorkflowDefinition.id == definition_id)
             .with_for_update().execution_options(populate_existing=True)
         )
-        if definition is None:
+        from app.workflows.list_deletion import is_deleted
+        if definition is None or is_deleted(self.session, "workflow", definition_id, current=True):
             raise NotFoundError("workflow definition not found")
         if definition.revision != revision:
             raise ConflictError("workflow draft revision has changed; reload before saving")
         return definition
 
-    def save(self, definition_id: str, revision: int, graph: WorkflowGraph) -> WorkflowDefinition:
+    def save(self, definition_id: str, revision: int, graph: WorkflowGraph, name: str | None = None) -> WorkflowDefinition:
         definition = self._lock_definition(definition_id, revision)
+        if name is not None:
+            if not name.strip() or len(name) > 120:
+                raise WorkflowValidationError("流程名称不能为空，且不能超过120字")
+            definition.name = name.strip()
         definition.draft_graph_json = graph_json(graph)
         definition.revision += 1
         self.session.flush()
@@ -240,7 +263,7 @@ class DefinitionService:
 
     def publish(self, definition_id: str, revision: int) -> WorkflowVersion:
         definition = self._lock_definition(definition_id, revision)
-        graph = WorkflowGraph.model_validate_json(definition.draft_graph_json)
+        graph = DraftGraph.model_validate_json(definition.draft_graph_json)
         validate_graph(graph)
         previous = self.session.scalar(
             select(WorkflowVersion.version)
@@ -257,6 +280,18 @@ class DefinitionService:
 
     def bind(self, schedule_id: str, version_id: str) -> WorkflowScheduleBinding:
         self.session.flush()
+        # Serialize list deletion and binding on the definition before taking
+        # schedule/version locks. Versions are immutable ownership pointers.
+        version = self.session.get(WorkflowVersion, version_id)
+        if version is None:
+            raise NotFoundError("published workflow version not found")
+        definition = self.session.scalar(select(WorkflowDefinition).where(
+            WorkflowDefinition.id == version.definition_id).with_for_update()
+            .execution_options(populate_existing=True))
+        from app.workflows.list_deletion import is_deleted
+        if definition is None or is_deleted(self.session, "workflow", definition.id, current=True):
+            raise NotFoundError("published workflow version not found")
+
         schedule = self.session.scalar(
             select(Schedule).where(Schedule.id == schedule_id).with_for_update()
             .execution_options(populate_existing=True)
@@ -277,10 +312,21 @@ class DefinitionService:
         if schedule.awaiting_feedback or active_execution or active_run:
             raise ConflictError("cannot change workflow binding while a schedule has an active run")
         version = self.session.scalar(
-            select(WorkflowVersion.id).where(WorkflowVersion.id == version_id).with_for_update()
+            select(WorkflowVersion).where(WorkflowVersion.id == version_id).with_for_update()
         )
         if version is None:
             raise NotFoundError("published workflow version not found")
+        from app.workflows.parameters import resolve_runtime_params
+
+        try:
+            graph = WorkflowGraph.model_validate_json(version.graph_json)
+            reject_retired_model_graph(graph)
+            resolve_runtime_params(graph,
+                                   json.loads(schedule.payload or "{}").get("node_runtime_params", {}))
+        except WorkflowValidationError:
+            raise
+        except ValueError as error:
+            raise WorkflowValidationError(str(error)) from error
         binding = self.session.scalar(
             select(WorkflowScheduleBinding).where(WorkflowScheduleBinding.schedule_id == schedule_id)
             .with_for_update().execution_options(populate_existing=True)

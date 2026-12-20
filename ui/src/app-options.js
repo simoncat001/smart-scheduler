@@ -1,111 +1,36 @@
-import { buildHeroGaugeOption } from "./chart-builders";
-import { workflowApi } from "./workflow-api.js";
+import { requestJson, workflowApi } from "./workflow-api.js";
 import { runtimeToMonitor } from "./workflow-monitor.js";
+import { pollWhileVisible } from "./visible-polling.js";
 
-const quaternaryKeys = ["ti_at", "zr_at", "nb_at", "v_at"];
-
-function createScheduleFormDefaults() {
-  return {
-    name: "",
-    target: "",
-    material_system: "Ti-Zr-Nb-V quaternary thin film",
-    sample_batch: "",
-    model_version: "",
-    substrate: "",
-    deposition_chamber: "",
-    sputter_component_id: "",
-    xrd_component_id: "xrd-lab-01",
-    eds_component_id: "eds-lab-01",
-    nanoindentation_component_id: "nanoindentation-lab-01",
-    objective: "",
-    ti_at: "",
-    zr_at: "",
-    nb_at: "",
-    v_at: "",
-    target_hardness_gpa: "",
-    composition_tolerance_at: "2.0",
-    optimize_goal: "maximize",
-    measurement_metric: "hardness_gpa",
-    priority: "6",
-    base_interval_seconds: "1800",
-    min_interval_seconds: "300",
-    max_interval_seconds: "7200",
-    retry_delay_seconds: "180",
-    feedback_timeout_seconds: "900",
-    max_consecutive_failures: "30",
-    start_in_seconds: "0",
-    notes: "",
-  };
-}
-
-function createHintSchedule() {
-  return {
-    ...createScheduleFormDefaults(),
-    target: "materials/sputter-cluster-01",
-    substrate: "Si(100)",
-    deposition_chamber: "Sputter-Cluster-01",
-    sputter_component_id: "Sputter-Cluster-01",
-    objective: "screen the current high-throughput mat_model composition space",
-    composition_tolerance_at: "2.0",
-    notes: "每轮使用 mat_model 预测空间生成 13x13 共 169 个实验样本。",
-  };
-}
-
-function feedbackDraftDefaults(execution, schedule) {
-  const payload = execution?.dispatch_payload || schedule?.payload || {};
-  const observation = execution?.feedback_observation || {};
-  const predicted =
-    payload.mat_model_candidate_composition_at_percent ||
-    payload.predicted_composition_at_percent ||
-    {};
-  const measured = observation.measured_composition_at_percent || {};
-  return {
-    outcome: "success",
-    quality_score: "0.90",
-    latency_ms: "1800",
-    deposition_sample_id:
-      observation.deposition_sample_id || payload.experiment_batch_id || payload.sample_batch || "",
-    sputter_run_id: observation.sputter_run_id || "",
-    xrd_phase: observation.xrd_phase || "",
-    xrd_note: observation.xrd_note || "",
-    hardness_gpa: observation.hardness_gpa ?? "",
-    eds_ti_at: measured.ti_at ?? observation.eds_ti_at ?? predicted.ti_at ?? "",
-    eds_zr_at: measured.zr_at ?? observation.eds_zr_at ?? predicted.zr_at ?? "",
-    eds_nb_at: measured.nb_at ?? observation.eds_nb_at ?? predicted.nb_at ?? "",
-    eds_v_at: measured.v_at ?? observation.eds_v_at ?? predicted.v_at ?? "",
-    note: "",
-  };
-}
-
-function compactObject(value) {
-  return Object.fromEntries(
-    Object.entries(value).filter(([, item]) => item !== "" && item !== null && item !== undefined)
-  );
-}
-
-function toNumber(value) {
-  return Number(value);
-}
-
-function toOptionalNumber(value) {
-  return value === "" || value === null || value === undefined ? null : Number(value);
-}
-
-function safeNumber(value) {
-  return value === "" || value === null || value === undefined ? 0 : Number(value);
-}
-
-function buildCompactTimestamp() {
-  return new Date().toISOString().replace(/[-:TZ.]/g, "").slice(0, 12);
-}
-
-function modelSpaceSummary(space) {
-  return (
-    space?.summary ||
-    space?.predicted_composition_space?.summary ||
-    "未加载 mat_model 成分空间"
-  );
-}
+const legacyCharacterizations = new Map([
+  ["xrd", {
+    label: "XRD",
+    title: "XRD 表征",
+    linkKey: "xrd",
+    linkY: 18,
+    waitingText: "等待 XRD 上传",
+    completedText: "XRD 批次已完成",
+    timelineText: "结构批次已上传",
+  }],
+  ["eds", {
+    label: "EDS",
+    title: "EDS 表征",
+    linkKey: "eds",
+    linkY: 50,
+    waitingText: "等待 EDS 上传",
+    completedText: "EDS 批次已完成",
+    timelineText: "成分批次已上传",
+  }],
+  ["nanoindentation", {
+    label: "纳米压痕",
+    title: "纳米压痕",
+    linkKey: "nano",
+    linkY: 82,
+    waitingText: "等待纳米压痕上传",
+    completedText: "纳米压痕批次已完成",
+    timelineText: "硬度批次已上传",
+  }],
+]);
 
 function resolveDetailRunId() {
   const params = new URLSearchParams(window.location.search);
@@ -119,24 +44,29 @@ function resolveThemeMode() {
 
 const appOptions = {
   data() {
+    const params = new URLSearchParams(window.location.search);
+    const view = params.get("view");
+    const isSessionHomeMode = !view && !params.get("workflow_id") && !params.get("run_id");
     return {
       themeMode: resolveThemeMode(),
-      isWorkflowBuilderMode: new URLSearchParams(window.location.search).get("view") === "workflow-builder",
+      isSessionHomeMode,
+      isWorkflowBuilderMode: view === "workflow-builder",
+      isAssistantSettingsMode: view === "assistant-settings",
+      isPlanningMode: view === "planning",
+      isWorkflowManagementMode: !isSessionHomeMode && !["workflow-builder", "planning", "dashboard", "assistant-settings"].includes(view) && !resolveDetailRunId(),
       workflowHealth: null,
       detailRunId: resolveDetailRunId(),
       executionDetail: null,
       executionSamplePlan: null,
-      detailLoading: false,
+      loadingDetailRunId: "",
+      detailRefreshEpoch: 0,
+      dashboardRefresh: null,
       schedules: [],
       executions: [],
       pendingExecutions: [],
-      recommendations: [],
-      feedbackDrafts: {},
-      modelSpace: null,
-      scheduleForm: createHintSchedule(),
-      activeTargetHardnessDraft: "",
-      activeTargetHardnessScheduleId: "",
-      activeTargetHardnessDirty: false,
+      scheduleForm: { name: "", target: "", interval: 1800 },
+      scheduleCreationPending: false,
+      scheduleCreationMessage: null,
       autoRefreshEnabled: true,
       recentTimelineExpanded: false,
       message: {
@@ -144,7 +74,6 @@ const appOptions = {
         tone: "neutral",
       },
       lastUpdatedAt: null,
-      actionState: {},
       refreshTimer: null,
     };
   },
@@ -155,19 +84,16 @@ const appOptions = {
     },
 
     detailExecution() {
-      return this.executionDetail?.execution || null;
-    },
-
-    detailRecommendations() {
-      return this.executionDetail?.recommendations || [];
+      const execution = this.executionDetail?.execution;
+      return execution?.id === this.detailRunId ? execution : null;
     },
 
     detailDataPackages() {
-      return this.executionDetail?.data_packages || [];
+      return this.detailExecution ? this.executionDetail.data_packages || [] : [];
     },
 
     detailEvents() {
-      return this.executionDetail?.events || [];
+      return this.detailExecution ? this.executionDetail.events || [] : [];
     },
 
     lastUpdatedText() {
@@ -175,34 +101,6 @@ const appOptions = {
         return "等待首次同步";
       }
       return `最近同步 ${this.formatTime(this.lastUpdatedAt)}`;
-    },
-
-    predictedCompositionSpace() {
-      return this.modelSpace?.predicted_composition_space || null;
-    },
-
-    predictedCompositionSummary() {
-      return modelSpaceSummary(this.modelSpace);
-    },
-
-    predictedCompositionCards() {
-      const labels = {
-        ti_at: "Ti",
-        zr_at: "Zr",
-        nb_at: "Nb",
-        v_at: "V",
-      };
-
-      return quaternaryKeys.map((key) => ({
-        key,
-        label: labels[key],
-        value: this.rangeLabel(this.predictedCompositionSpace?.elements?.[key]),
-        detail: this.medianLabel(this.predictedCompositionSpace?.elements?.[key]),
-      }));
-    },
-
-    predictedIntervalRows() {
-      return this.intervalRowsFromSpace(this.predictedCompositionSpace);
     },
 
     activeSchedule() {
@@ -245,10 +143,6 @@ const appOptions = {
       return this.activeSchedule?.id || null;
     },
 
-    editableTargetSchedule() {
-      return this.activeSchedule || null;
-    },
-
     sortedPendingExecutions() {
       const pendingExecutions = this.activeScheduleId
         ? this.pendingExecutions.filter((item) => item.schedule_id === this.activeScheduleId)
@@ -265,318 +159,21 @@ const appOptions = {
       });
     },
 
-    currentPredictionExecution() {
-      if (this.activeScheduleId) {
-        return (
-          this.sortedPendingExecutions[0] ||
-          this.executions.find((item) => item.schedule_id === this.activeScheduleId) ||
-          null
-        );
-      }
-      return this.sortedPendingExecutions[0] || this.executions[0] || null;
-    },
-
-    latestClosedExecution() {
-      const executions = this.activeScheduleId
-        ? this.executions.filter((item) => item.schedule_id === this.activeScheduleId)
-        : this.executions;
-      return (
-        executions.find((item) => item.status !== "awaiting_feedback") || null
-      );
-    },
-
-    latestRenderableClosedExecution() {
-      const pending = this.currentPredictionExecution;
-      if (!pending) {
-        return this.latestClosedExecution;
-      }
-
-      const sameScheduleClosed = this.executions.filter(
-        (item) =>
-          item.schedule_id === pending.schedule_id && item.status !== "awaiting_feedback"
-      );
-      const preferred = sameScheduleClosed.find((item) => this.executionIsRenderableClosedLoop(item));
-      return preferred || sameScheduleClosed[0] || this.latestClosedExecution;
-    },
-
-    currentMonitorHandoffPair() {
-      for (const pending of this.sortedPendingExecutions) {
-        if (
-          !this.executionHasModelDispatch(pending) ||
-          this.executionHasUploadedInstruments(pending)
-        ) {
-          continue;
-        }
-
-        const latestClosed = this.executions.find((item) => {
-          if (
-            item.schedule_id !== pending.schedule_id ||
-            item.status === "awaiting_feedback"
-          ) {
-            return false;
-          }
-          return this.executionIsRenderableClosedLoop(item);
-        });
-
-        if (latestClosed) {
-          return { pending, latestClosed };
-        }
-      }
-      return null;
-    },
-
-    currentMonitorExecution() {
-      const handoff = this.currentMonitorHandoffPair;
-      if (handoff) {
-        return handoff.latestClosed;
-      }
-
-      const pending = this.currentPredictionExecution;
-      const latestClosed = this.latestRenderableClosedExecution;
-
-      if (
-        pending &&
-        latestClosed &&
-        pending.id !== latestClosed.id &&
-        this.executionHasModelDispatch(pending) &&
-        !this.executionHasUploadedInstruments(pending)
-      ) {
-        return latestClosed;
-      }
-
-      return pending || latestClosed || null;
-    },
-
     currentMonitorDisplayExecution() {
-      if (this.currentPredictionExecution?.workflow_runtime || this.currentPredictionExecution?.dispatch_payload?.workflow_version_id) {
-        return this.currentPredictionExecution;
-      }
-      return this.currentMonitorHandoffPair?.latestClosed || this.currentMonitorExecution;
-    },
-
-    currentMonitorPendingExecution() {
-      return this.currentMonitorHandoffPair?.pending || null;
+      return this.sortedPendingExecutions[0]
+        || this.executions.find((item) => item.schedule_id === this.activeScheduleId)
+        || this.executions[0]
+        || null;
     },
 
     currentRoundProgress() {
-      const execution = this.currentMonitorDisplayExecution;
-      if (!execution) {
-        return { percent: 0, completed: 0, total: 0, round: "-", label: "暂无轮次", arcD: "M 30 120 A 90 90 0 0 1 30 120" };
-      }
-      const nodes = this.executionFlowNodes(execution);
-      const runtimeMonitor = execution.workflow_runtime?.graph ? runtimeToMonitor(execution.workflow_runtime) : null;
-      const total = runtimeMonitor ? runtimeMonitor.total : nodes.length || 1;
-      const completed = runtimeMonitor ? runtimeMonitor.completed : nodes.filter(
-        (n) => n.status === "completed" || n.status === "uploaded" || n.status === "triggered"
-      ).length;
-      const percent = total ? Math.round((completed / total) * 100) : runtimeMonitor?.status === "completed" ? 100 : 0;
-      const round = this.executionRound(execution);
-      const label = percent >= 100 ? "本轮完成" : `${completed}/${total} 阶段`;
-      // semicircle arc: center (120,120), r=90, sweep 180°
-      // angle goes from π (left) to 0 (right), sweep along bottom
-      const r = 90;
-      const cx = 120, cy = 120;
-      const angle = Math.PI - (percent / 100) * Math.PI; // π at 0%, 0 at 100%
-      const nodeX = cx + r * Math.cos(angle);
-      const nodeY = cy - r * Math.sin(angle); // negative because SVG y goes down
-      // build arc path from start (30,120) to current position
-      const sweep = (percent / 100) * Math.PI;
-      const endX = cx + r * Math.cos(Math.PI - sweep);
-      const endY = cy - r * Math.sin(Math.PI - sweep);
-      const largeArc = percent > 50 ? 1 : 0;
-      const arcD = `M 30 120 A ${r} ${r} 0 0 1 ${endX} ${endY}`;
-      return {
-        percent,
-        completed,
-        total,
-        round,
-        label,
-        nodeX,
-        nodeY,
-        arcD,
-      };
+      const monitor = this.executionMonitor(this.currentMonitorDisplayExecution);
+      if (!monitor) return null;
+      const completed = monitor.completed ?? monitor.nodes.filter(node => node.status === "completed").length;
+      const total = monitor.total ?? monitor.nodes.length;
+      const percent = total ? Math.round((completed / total) * 100) : monitor.status === "completed" ? 100 : 0;
+      return { percent };
     },
-
-    currentMonitorSourceText() {
-      const handoff = this.currentMonitorHandoffPair;
-      if (handoff) {
-        return "上一轮刚完成";
-      }
-
-      const pending = this.currentPredictionExecution;
-      const latestClosed = this.latestRenderableClosedExecution;
-      const monitor = this.currentMonitorExecution;
-
-      if (
-        monitor &&
-        latestClosed &&
-        monitor.id === latestClosed.id &&
-        pending &&
-        pending.id !== latestClosed.id &&
-        this.executionHasModelDispatch(pending) &&
-        !this.executionHasUploadedInstruments(pending)
-      ) {
-        return "上一轮刚完成";
-      }
-      if (monitor && pending && monitor.id === pending.id && pending.status === "awaiting_feedback") {
-        return "当前待上传轮次";
-      }
-      if (monitor && latestClosed && monitor.id === latestClosed.id) {
-        return "最近一轮回看";
-      }
-      return "暂无执行可监控";
-    },
-
-    heroOverviewOption() {
-      const execution = this.currentMonitorDisplayExecution;
-      return buildHeroGaugeOption({
-        execution,
-        monitor: this.executionMonitor(execution),
-        scheduleName: execution ? this.scheduleName(execution) : "等待首轮派发",
-        roundLabel: execution ? `第 ${this.executionRound(execution)} 轮` : "暂无轮次",
-        targetHardness: execution ? this.executionContext(execution).target_hardness_gpa : null,
-      });
-    },
-
-    currentExecutionPredictionSpace() {
-      const execution = this.currentPredictionExecution;
-      return execution ? this.executionContext(execution).predicted_composition_space || null : null;
-    },
-
-    currentExecutionPredictionRows() {
-      return this.intervalRowsFromSpace(this.currentExecutionPredictionSpace);
-    },
-
-    predictionDeckData() {
-      if (this.primaryRecommendation) {
-        return {
-          kicker: "Next Space",
-          title: "下一轮建议",
-          meta: "下一轮建议由系统自动应用；全程仅目标硬度可调整",
-          source: this.primaryRecommendation.suggested_payload || {},
-          rangeSpace: this.primaryRecommendation.suggested_payload?.predicted_composition_space || null,
-          rangeTheme: "sage",
-          rowKeyPrefix: `next-${this.primaryRecommendation.schedule_id}`,
-        };
-      }
-
-      if (this.currentPredictionExecution) {
-        return {
-          kicker: "Current Space",
-          title: "当前执行预测结果",
-          meta:
-            this.executionContext(this.currentPredictionExecution).target_hardness_gpa !== undefined &&
-            this.executionContext(this.currentPredictionExecution).target_hardness_gpa !== null
-              ? `第 ${this.executionRound(this.currentPredictionExecution)} 轮 · 目标硬度 ${this.executionContext(this.currentPredictionExecution).target_hardness_gpa} GPa`
-              : `第 ${this.executionRound(this.currentPredictionExecution)} 轮`,
-          source: this.executionContext(this.currentPredictionExecution),
-          rangeSpace: this.currentExecutionPredictionSpace,
-          rangeTheme: "warm",
-          rowKeyPrefix: "current",
-        };
-      }
-
-      return null;
-    },
-
-    currentMonitorModelPayload() {
-      const execution = this.currentMonitorDisplayExecution;
-      if (!execution) {
-        return null;
-      }
-
-      const executionPayload = this.executionContext(execution);
-      const recommendation = this.recommendationForExecution(execution);
-      const recommendationPayload =
-        recommendation && recommendation.source_execution_id === execution.id
-          ? recommendation.suggested_payload || null
-          : null;
-      const hasModelResult = (payload) =>
-        Boolean(
-          payload &&
-            (payload.mat_model_candidate_rank !== null &&
-              payload.mat_model_candidate_rank !== undefined)
-        ) || Boolean(payload?.mat_model_online_refresh_applied);
-
-      if (execution.status === "awaiting_feedback" && hasModelResult(executionPayload)) {
-        return executionPayload;
-      }
-      if (hasModelResult(recommendationPayload)) {
-        return recommendationPayload;
-      }
-      if (hasModelResult(executionPayload)) {
-        return executionPayload;
-      }
-      return null;
-    },
-
-    currentMonitorModelResult() {
-      const payload = this.currentMonitorModelPayload;
-      if (!payload) {
-        return null;
-      }
-
-      const rank = payload.mat_model_candidate_rank;
-      const predictedHardness = payload.mat_model_predicted_hardness_gpa;
-      const predictedStd = payload.mat_model_predicted_std_gpa;
-      const generatedAt = payload.mat_model_online_refresh_generated_at;
-      const refreshSampleCount = payload.mat_model_online_refresh_sample_count;
-
-      return {
-        title: payload.predicted_composition_space
-          ? "成分区间已生成"
-          : payload.mat_model_online_refresh_applied
-            ? "模型刷新已完成"
-            : "模型结果",
-        summary: this.compositionSummary(payload),
-        composition:
-          payload.mat_model_candidate_composition_at_percent ||
-          payload.predicted_composition_at_percent
-            ? `当前调度代表点：${this.formatComposition(payload)}`
-            : null,
-        rank,
-        predictedHardness:
-          predictedHardness !== null && predictedHardness !== undefined
-            ? Number(predictedHardness).toFixed(2)
-            : null,
-        predictedStd:
-          predictedStd !== null && predictedStd !== undefined
-            ? Number(predictedStd).toFixed(2)
-            : null,
-        roleLabel: payload.mat_model_selection_role_label || null,
-        generatedAt,
-        refreshSampleCount:
-          refreshSampleCount !== null && refreshSampleCount !== undefined
-            ? Number(refreshSampleCount)
-            : null,
-        nextAction: payload.next_action || null,
-      };
-    },
-
-    primaryRecommendation() {
-      const scheduleId =
-        this.currentMonitorPendingExecution?.schedule_id ||
-        this.currentMonitorDisplayExecution?.schedule_id ||
-        this.currentPredictionExecution?.schedule_id ||
-        null;
-
-      if (scheduleId) {
-        const matched = this.recommendations.find((item) => item.schedule_id === scheduleId);
-        if (matched) {
-          return matched;
-        }
-      }
-
-      return this.recommendations[0] || null;
-    },
-
-    dashboardComposerMode() {
-      if (!this.activeSchedule && this.pendingExecutions.length === 0) {
-        return "create";
-      }
-      return "wait";
-    },
-
   },
 
   watch: {
@@ -590,7 +187,7 @@ const appOptions = {
 
   mounted() {
     this.applyThemeMode(this.themeMode);
-    if (this.isWorkflowBuilderMode) return;
+    if (this.isSessionHomeMode || this.isPlanningMode || this.isWorkflowBuilderMode || this.isWorkflowManagementMode || this.isAssistantSettingsMode) return;
     if (this.isExecutionDetailMode) {
       void this.refreshExecutionDetail();
     } else {
@@ -600,10 +197,10 @@ const appOptions = {
   },
 
   beforeUnmount() {
-    if (this.refreshTimer) {
-      clearInterval(this.refreshTimer);
-      this.refreshTimer = null;
-    }
+    this.detailRefreshEpoch++;
+    this.dashboardRefresh = null;
+    this.refreshTimer?.stop();
+    this.refreshTimer = null;
   },
 
   methods: {
@@ -619,27 +216,8 @@ const appOptions = {
       this.themeMode = this.themeMode === "dark" ? "light" : "dark";
     },
 
-    executionHasModelDispatch(execution) {
-      const payload = execution?.dispatch_payload || {};
-      const backendStatus = execution?.model_inference?.status || "";
-      return Boolean(
-        backendStatus === "dispatch_scheduled" ||
-          backendStatus === "dispatched" ||
-          backendStatus === "candidate_ready" ||
-          backendStatus === "refreshed" ||
-          payload.mat_model_online_refresh_applied ||
-          (payload.mat_model_candidate_rank !== null &&
-            payload.mat_model_candidate_rank !== undefined)
-      );
-    },
-
     executionObservation(execution) {
       return execution?.feedback_observation || {};
-    },
-
-    executionAutoDispatch(execution) {
-      const autoDispatch = this.executionObservation(execution).auto_dispatch;
-      return autoDispatch && typeof autoDispatch === "object" ? autoDispatch : {};
     },
 
     instrumentObservationParsed(instrumentCode, observation) {
@@ -702,10 +280,6 @@ const appOptions = {
           : [],
         workflow_progress: workflowProgress,
       };
-    },
-
-    executionWorkflowProgress(execution) {
-      return this.executionFeedbackSnapshot(execution)?.workflow_progress || null;
     },
 
     executionInstrumentStateMap(execution) {
@@ -777,20 +351,6 @@ const appOptions = {
       return stateMap;
     },
 
-    executionClosedLoopReady(execution) {
-      const snapshot = this.executionFeedbackSnapshot(execution);
-      return Boolean(snapshot?.closed_loop_ready || snapshot?.workflow_progress?.is_complete);
-    },
-
-    executionIsRenderableClosedLoop(execution) {
-      return Boolean(
-        this.executionClosedLoopReady(execution) ||
-          this.executionAutoDispatch(execution).triggered ||
-          execution?.status === "success" ||
-          execution?.status === "partial"
-      );
-    },
-
     uploadActivityTimestamp(execution) {
       const uploads = this.executionInstrumentStateMap(execution);
       let latest = null;
@@ -818,26 +378,6 @@ const appOptions = {
       return latest;
     },
 
-    actionKey(action, id) {
-      return `${action}:${id}`;
-    },
-
-    isPending(key) {
-      return Boolean(this.actionState[key]);
-    },
-
-    async runWithAction(key, callback) {
-      if (this.actionState[key]) {
-        return;
-      }
-      this.actionState[key] = true;
-      try {
-        await callback();
-      } finally {
-        this.actionState[key] = false;
-      }
-    },
-
     setMessage(text, tone = "neutral") {
       this.message = { text, tone };
     },
@@ -856,10 +396,7 @@ const appOptions = {
     },
 
     stageStateLabel(status, code = "") {
-      if (code === "model_inference" && status === "pending") {
-        return "待预测开始";
-      }
-      if (["xrd", "eds", "nanoindentation"].includes(code) && ["current", "triggered", "pending"].includes(status)) {
+      if (legacyCharacterizations.has(code) && ["current", "triggered", "pending"].includes(status)) {
         return "待上传";
       }
       const labels = {
@@ -893,229 +430,20 @@ const appOptions = {
       }).format(value);
     },
 
-    rangeLabel(stats) {
-      if (!stats) {
-        return "-";
-      }
-      return `${Number(stats.min).toFixed(1)}-${Number(stats.max).toFixed(1)}`;
-    },
-
-    medianLabel(stats) {
-      if (!stats || stats.median === undefined || stats.median === null) {
-        return "at.%";
-      }
-      return `P50 ${Number(stats.median).toFixed(1)} at.%`;
-    },
-
-    intervalValue(stats, key) {
-      const value = stats?.[key];
-      if (value === undefined || value === null || Number.isNaN(Number(value))) {
-        return "-";
-      }
-      return Number(value).toFixed(1);
-    },
-
-    intervalRowsFromSpace(space) {
-      const labels = {
-        ti_at: "Ti",
-        zr_at: "Zr",
-        nb_at: "Nb",
-        v_at: "V",
-      };
-
-      return quaternaryKeys.map((key) => {
-        const stats = space?.elements?.[key] || {};
-        return {
-          key,
-          label: labels[key],
-          min: this.intervalValue(stats, "min"),
-          p10: this.intervalValue(stats, "p10"),
-          p50: this.intervalValue(stats, "median"),
-          p90: this.intervalValue(stats, "p90"),
-          max: this.intervalValue(stats, "max"),
-        };
-      });
-    },
-
-    persistedTargetHardness(schedule) {
-      const payload = this.schedulePayload(schedule);
-      return toOptionalNumber(
-        payload?.target_hardness_gpa ?? payload?.target_metric_value ?? null
-      );
-    },
-
-    syncActiveTargetHardnessDraft(force = false) {
-      const schedule = this.editableTargetSchedule;
-      const scheduleId = schedule?.id || "";
-      const nextValue = schedule ? this.persistedTargetHardness(schedule) : null;
-      const serializedValue =
-        nextValue === null || nextValue === undefined ? "" : String(nextValue);
-
-      if (
-        force ||
-        scheduleId !== this.activeTargetHardnessScheduleId ||
-        !this.activeTargetHardnessDirty
-      ) {
-        this.activeTargetHardnessDraft = serializedValue;
-        this.activeTargetHardnessScheduleId = scheduleId;
-        this.activeTargetHardnessDirty = false;
-      }
-    },
-
-    markActiveTargetHardnessDirty() {
-      this.activeTargetHardnessDirty = true;
-    },
-
-    sputterPowerRows(source) {
-      const plan = source?.sputter_power_plan_w;
-      if (!plan || typeof plan !== "object") {
-        return [];
-      }
-
-      const labels = {
-        ti_at: "Ti",
-        zr_at: "Zr",
-        nb_at: "Nb",
-        v_at: "V",
-      };
-
-      return quaternaryKeys
-        .map((key) => {
-          const value = plan[key];
-          if (value === undefined || value === null || Number.isNaN(Number(value))) {
-            return null;
-          }
-          return {
-            key,
-            label: labels[key],
-            value: `${Number(value).toFixed(1)} W`,
-          };
-        })
-        .filter(Boolean);
-    },
-
-    predictionElementCards(source) {
-      const intervalRows = this.intervalRowsFromSpace(source?.predicted_composition_space || null);
-      const powerRows = Object.fromEntries(
-        this.sputterPowerRows(source).map((row) => [row.key, row])
-      );
-
-      return intervalRows.map((row) => ({
-        ...row,
-        power: powerRows[row.key]?.value || "-",
-      }));
-    },
-
-    formatComposition(source) {
-      const composition =
-        source?.mat_model_candidate_composition_at_percent ||
-        source?.predicted_composition_at_percent ||
-        source?.measured_composition_at_percent ||
-        compactObject({
-          ti_at: toOptionalNumber(source?.ti_at),
-          zr_at: toOptionalNumber(source?.zr_at),
-          nb_at: toOptionalNumber(source?.nb_at),
-          v_at: toOptionalNumber(source?.v_at),
-        });
-
-      const keys = quaternaryKeys.filter((key) => composition[key] !== undefined);
-      if (keys.length !== 4) {
-        return "未定义四元成分";
-      }
-      return keys
-        .map((key) => `${key.split("_")[0].toUpperCase()} ${Number(composition[key]).toFixed(1)}`)
-        .join(" / ") + " at.%";
-    },
-
-    compositionSpace(source) {
-      return source?.predicted_composition_space || null;
-    },
-
-    compositionSummary(source) {
-      const space = this.compositionSpace(source);
-      if (space?.summary) {
-        return space.summary;
-      }
-      if (source?.composition_summary) {
-        return source.composition_summary;
-      }
-      return this.formatComposition(source);
-    },
-
-    batchPlan(source) {
-      return source?.predicted_batch_plan || null;
-    },
-
-    batchPlanLabel(source) {
-      const plan = this.batchPlan(source);
-      if (!plan) {
-        return null;
-      }
-      return `${plan.rows}×${plan.cols} / ${plan.total_samples} 点`;
-    },
-
     findSchedule(scheduleId) {
       return this.schedules.find((item) => item.id === scheduleId) || null;
     },
 
-    schedulePayload(schedule) {
-      return schedule?.payload || {};
-    },
-
-    workflowSteps(schedule) {
-      return this.schedulePayload(schedule).workflow_steps || [];
-    },
-
-    executionWorkflow(execution) {
-      const feedbackProgress = this.executionWorkflowProgress(execution);
-      if (feedbackProgress?.steps?.length) {
-        return feedbackProgress;
-      }
-
-      const dispatchProgress = execution?.dispatch_payload?.workflow_run;
-      if (dispatchProgress?.steps?.length) {
-        return dispatchProgress;
-      }
-
-      const steps = (execution?.dispatch_payload?.workflow_steps || []).map((step, index) => ({
-        ...step,
-        status: index === 0 ? "current" : "pending",
-      }));
-      return {
-        steps,
-        completed_count: 0,
-        total_steps: steps.length,
-        current_step: steps[0]?.code || null,
-        is_complete: false,
-        missing_steps: steps.map((step) => ({ code: step.code, title: step.title })),
-      };
-    },
-
     workflowSummary(execution) {
       const monitor = this.executionMonitor(execution);
-      if (!monitor) {
-        return "未定义工序计划";
-      }
-      return monitor.summary;
+      if (!monitor) return "未定义工序计划";
+      return monitor.summary || `已完成 ${monitor.completed}/${monitor.total} 个节点`;
     },
 
     workflowMissingText(execution) {
       if (execution?.workflow_runtime?.graph) return runtimeToMonitor(execution.workflow_runtime).hint || "流程已完成";
       if (execution?.dispatch_payload?.workflow_version_id) return "固定版本流程图未加载";
       return this.executionMonitor(execution)?.hint || "当前无缺失步骤";
-    },
-
-    stepStatusLabel(status) {
-      const labels = {
-        completed: "已完成",
-        current: "当前",
-        pending: "待执行",
-      };
-      return labels[status] || status;
-    },
-
-    executionContext(execution) {
-      return execution.dispatch_payload || this.findSchedule(execution.schedule_id)?.payload || {};
     },
 
     executionRound(execution) {
@@ -1134,92 +462,6 @@ const appOptions = {
       return this.findSchedule(execution.schedule_id)?.name || execution.schedule_id;
     },
 
-    executionTarget(execution) {
-      return this.findSchedule(execution.schedule_id)?.target || "未知目标";
-    },
-
-    currentExecutionForSchedule(schedule) {
-      if (!schedule) {
-        return null;
-      }
-
-      return (
-        this.pendingExecutions.find((item) => item.schedule_id === schedule.id) ||
-        this.executions.find((item) => item.schedule_id === schedule.id) ||
-        null
-      );
-    },
-
-    scheduleCurrentRound(schedule) {
-      const execution = this.currentExecutionForSchedule(schedule);
-      if (!execution) {
-        return "-";
-      }
-      return `第 ${this.executionRound(execution)} 轮`;
-    },
-
-    scheduleCurrentRoundStartedAt(schedule) {
-      const execution = this.currentExecutionForSchedule(schedule);
-      return execution?.dispatched_at || execution?.scheduled_for || null;
-    },
-
-    scheduleObjective(schedule) {
-      const payload = this.schedulePayload(schedule);
-      return payload.objective || schedule.description || "未填写实验目标";
-    },
-
-    scheduleTags(schedule) {
-      const payload = this.schedulePayload(schedule);
-      return [
-        payload.material_system,
-        payload.workflow_name,
-        payload.deposition_chamber,
-        payload.measurement_metric,
-      ].filter(Boolean);
-    },
-
-    scheduleConditionChips(schedule) {
-      const payload = this.schedulePayload(schedule);
-      return [
-        this.compositionSummary(payload),
-        payload.target_hardness_gpa ? `目标硬度 ${payload.target_hardness_gpa} GPa` : null,
-        payload.substrate ? `基底 ${payload.substrate}` : null,
-        payload.model_version ? `模型 ${payload.model_version}` : null,
-        ...this.optimizationChips(payload),
-      ].filter(Boolean);
-    },
-
-    optimizationChips(source) {
-      if (!source || typeof source !== "object") {
-        return [];
-      }
-
-      const modelVersion = String(source.model_version || "");
-      const applied =
-        Boolean(source.mat_model_online_refresh_applied) ||
-        modelVersion.endsWith("+online");
-      const sampleCount = source.mat_model_online_refresh_sample_count;
-
-      if (applied) {
-        return [
-          "在线增量优化",
-          sampleCount !== undefined && sampleCount !== null
-            ? `闭环样本 ${Number(sampleCount)} 条`
-            : null,
-        ].filter(Boolean);
-      }
-
-      if (modelVersion || source.mat_model_candidate_rank) {
-        return ["基础 mat_model 候选"];
-      }
-
-      return [];
-    },
-
-    instrumentComponents(source) {
-      return source?.instrument_components || {};
-    },
-
     normalizedUploadStatus(uploadState) {
       const status = String(uploadState?.status || "").trim().toLowerCase();
       if (status === "success") {
@@ -1234,83 +476,6 @@ const appOptions = {
         : `${fallbackTitle} 上传失败`;
       const note = String(uploadState?.note || "").trim();
       return note ? `${failedAt}，${note}` : failedAt;
-    },
-
-    instrumentComponentChips(schedule) {
-      const components = this.instrumentComponents(this.schedulePayload(schedule));
-      return Object.values(components).map(
-        (component) => `${component.title} · ${component.component_id}`
-      );
-    },
-
-    executionInstrumentStates(execution) {
-      const components = this.instrumentComponents(execution.dispatch_payload || {});
-      const uploads = this.executionInstrumentStateMap(execution);
-      return Object.entries(components).map(([code, component]) => {
-        const state = uploads[code] || {};
-        const uploadStatus = this.normalizedUploadStatus(state);
-        const parsed = uploadStatus === "parsed";
-        return {
-          code,
-          title: component.title,
-          componentId: component.component_id,
-          detail:
-            uploadStatus === "failed"
-              ? this.uploadFailureDetail(state, component.title)
-              : parsed || state.uploaded_at
-                ? `最近上传 ${this.formatDateTime(state.parsed_at || state.uploaded_at)}`
-                : uploadStatus === "triggered"
-                  ? "上传已触发，等待数据上送"
-                  : "等待上传",
-          status:
-            uploadStatus === "failed"
-              ? "failed"
-              : parsed || state.uploaded_at
-                ? "completed"
-                : uploadStatus === "triggered"
-                  ? "triggered"
-                  : "pending",
-        };
-      });
-    },
-
-    instrumentComponentId(execution, instrumentCode) {
-      return this.instrumentComponents(execution.dispatch_payload || {})[instrumentCode]?.component_id || "";
-    },
-
-    recommendationForExecution(execution) {
-      if (!execution) {
-        return null;
-      }
-      return this.recommendations.find((item) => item.schedule_id === execution.schedule_id) || null;
-    },
-
-    executionHasUploadedInstruments(execution) {
-      const uploads = this.executionInstrumentStateMap(execution);
-      return Object.values(uploads).some((item) =>
-        Boolean(item?.uploaded_at || item?.parsed_at || item?.failed_at || item?.triggered_at)
-      );
-    },
-
-    pendingModelHandoffExecution(execution) {
-      if (!execution) {
-        return null;
-      }
-
-      return (
-        this.sortedPendingExecutions.find((item) => {
-          if (item.schedule_id !== execution.schedule_id) {
-            return false;
-          }
-          if (item.id === execution.id) {
-            return false;
-          }
-          if (!this.executionHasModelDispatch(item)) {
-            return false;
-          }
-          return !this.executionHasUploadedInstruments(item);
-        }) || null
-      );
     },
 
     hasMeasuredComposition(observation) {
@@ -1337,125 +502,42 @@ const appOptions = {
       const observation = this.executionObservation(execution);
       const uploads = this.executionInstrumentStateMap(execution);
       const feedbackSnapshot = this.executionFeedbackSnapshot(execution);
-      const workflowProgress =
-        feedbackSnapshot?.workflow_progress && typeof feedbackSnapshot.workflow_progress === "object"
-          ? feedbackSnapshot.workflow_progress
-          : execution.dispatch_payload?.workflow_run && typeof execution.dispatch_payload.workflow_run === "object"
-            ? execution.dispatch_payload.workflow_run
-            : null;
+      const workflowProgress = feedbackSnapshot?.workflow_progress;
+      const steps = Array.isArray(workflowProgress?.steps) ? workflowProgress.steps : [];
       const workflowStepStatus = Object.fromEntries(
-        Array.isArray(workflowProgress?.steps)
-          ? workflowProgress.steps
-              .filter((step) => step && typeof step === "object" && step.code)
-              .map((step) => [step.code, step.status || "pending"])
-          : []
+        steps
+          .filter((step) => step?.code)
+          .map((step) => [step.code, step.status])
       );
-      const components = this.instrumentComponents(execution.dispatch_payload || {});
-      const autoDispatch = this.executionAutoDispatch(execution);
-      const recommendation = this.recommendationForExecution(execution);
-      const recommendationPayload = recommendation?.suggested_payload || {};
-      const dispatchPayload = execution.dispatch_payload || {};
-      const backendInference = execution.model_inference || null;
-      const backendInferenceStatus = String(backendInference?.status || "");
-      const backendInferenceFailed = backendInferenceStatus === "failed";
-      const backendInferenceFailureText = String(
-        backendInference?.error || backendInference?.summary || ""
-      ).trim();
-      const pendingHandoff = this.pendingModelHandoffExecution(execution);
-      const handoffDispatchPayload = pendingHandoff?.dispatch_payload || {};
-      const prepStarted = Boolean(
+      const components = execution.dispatch_payload?.instrument_components || {};
+      const prepComplete = Boolean(
         execution.dispatched_at ||
           execution.scheduled_for ||
           execution.id ||
           execution.dispatch_payload?.experiment_batch_id
       );
 
-      const prepComplete = prepStarted;
-      const xrdUploadStatus = this.normalizedUploadStatus(uploads.xrd);
-      const edsUploadStatus = this.normalizedUploadStatus(uploads.eds);
-      const nanoUploadStatus = this.normalizedUploadStatus(uploads.nanoindentation);
-      const xrdUploaded = Boolean(uploads.xrd?.uploaded_at || uploads.xrd?.parsed_at);
-      const edsUploaded = Boolean(uploads.eds?.uploaded_at || uploads.eds?.parsed_at);
-      const nanoUploaded = Boolean(
-        uploads.nanoindentation?.uploaded_at || uploads.nanoindentation?.parsed_at
-      );
-      const xrdParsed = xrdUploadStatus === "parsed";
-      const edsParsed = edsUploadStatus === "parsed";
-      const nanoParsed = nanoUploadStatus === "parsed";
-      const xrdFailed = xrdUploadStatus === "failed";
-      const edsFailed = edsUploadStatus === "failed";
-      const nanoFailed = nanoUploadStatus === "failed";
-      const xrdComplete = workflowStepStatus.xrd === "completed" || xrdParsed || xrdUploaded;
-      const edsComplete = workflowStepStatus.eds === "completed" || edsParsed || edsUploaded;
-      const nanoComplete =
-        workflowStepStatus.nanoindentation === "completed" || nanoParsed || nanoUploaded;
-      const characterizationCompleteCount = [xrdComplete, edsComplete, nanoComplete].filter(Boolean).length;
-      const characterizationUploadedCount = [xrdUploaded, edsUploaded, nanoUploaded].filter(Boolean).length;
-      const failedCharacterizations = [
-        xrdFailed ? "XRD" : null,
-        edsFailed ? "EDS" : null,
-        nanoFailed ? "纳米压痕" : null,
-      ].filter(Boolean);
-      const missingCharacterizations = [
-        !xrdComplete ? "XRD" : null,
-        !edsComplete ? "EDS" : null,
-        !nanoComplete ? "纳米压痕" : null,
-      ].filter(Boolean);
+      const characterizations = Array.from(legacyCharacterizations, ([code, instrument]) => {
+        const upload = uploads[code];
+        const uploadStatus = this.normalizedUploadStatus(upload);
+        return {
+          ...instrument,
+          code,
+          upload,
+          failed: uploadStatus === "failed",
+          complete: uploadStatus !== "failed" && (workflowStepStatus[code] === "completed" ||
+            uploadStatus === "parsed" || Boolean(upload?.uploaded_at || upload?.parsed_at)),
+        };
+      });
+      const failedCharacterizations = characterizations.filter((item) => item.failed).map((item) => item.label);
+      const missingCharacterizations = characterizations.filter((item) => !item.complete).map((item) => item.label);
+      const characterizationCompleteCount = characterizations.length - missingCharacterizations.length;
 
-      const inferenceUnlocked = Boolean(
+      const feedbackReady = failedCharacterizations.length === 0 && Boolean(
         feedbackSnapshot?.closed_loop_ready ||
         workflowProgress?.is_complete ||
-        characterizationCompleteCount === 3
+        missingCharacterizations.length === 0
       );
-      const inferenceTriggered =
-        backendInferenceStatus === "dispatched" || Boolean(autoDispatch.triggered);
-      const inferenceScheduled =
-        backendInferenceStatus === "dispatch_scheduled" || Boolean(autoDispatch.scheduled);
-      const dispatchedModelRefreshApplied = Boolean(
-        dispatchPayload.mat_model_online_refresh_applied ||
-        handoffDispatchPayload.mat_model_online_refresh_applied
-      );
-      const dispatchedCandidateReady =
-        (dispatchPayload.mat_model_candidate_rank !== null &&
-          dispatchPayload.mat_model_candidate_rank !== undefined) ||
-        (handoffDispatchPayload.mat_model_candidate_rank !== null &&
-          handoffDispatchPayload.mat_model_candidate_rank !== undefined);
-      const inferenceRefreshApplied = Boolean(
-        backendInferenceStatus === "refreshed" ||
-        dispatchedModelRefreshApplied ||
-          (recommendation &&
-            recommendation.source_execution_id === execution.id &&
-            recommendationPayload.mat_model_online_refresh_applied)
-      );
-      const inferenceCandidateReady = Boolean(
-        backendInferenceStatus === "candidate_ready" ||
-          backendInferenceStatus === "dispatch_scheduled" ||
-          backendInferenceStatus === "dispatched" ||
-        dispatchedCandidateReady ||
-          (recommendation &&
-            recommendation.source_execution_id === execution.id &&
-            recommendationPayload.mat_model_candidate_rank !== null &&
-            recommendationPayload.mat_model_candidate_rank !== undefined)
-      );
-      const currentRoundAwaitingPredictionStart = Boolean(
-        execution.status === "awaiting_feedback" && characterizationCompleteCount < 3
-      );
-      const inferenceInvoked =
-        !currentRoundAwaitingPredictionStart &&
-        (inferenceTriggered || inferenceCandidateReady || inferenceRefreshApplied);
-      const inferenceCompleted =
-        !currentRoundAwaitingPredictionStart &&
-        (inferenceTriggered ||
-          inferenceScheduled ||
-          inferenceCandidateReady ||
-          inferenceRefreshApplied);
-      const gateStatus = currentRoundAwaitingPredictionStart
-        ? "locked"
-        : inferenceTriggered
-          ? "triggered"
-          : inferenceUnlocked
-            ? "open"
-            : "locked";
 
       const prepDetail = observation.deposition_sample_id
         ? `样品 ${observation.deposition_sample_id}`
@@ -1465,243 +547,75 @@ const appOptions = {
             ? `已派发批次 ${execution.dispatch_payload.experiment_batch_id}`
             : "本轮一经开始即视为制备完成";
 
-      const xrdDetail = xrdComplete
-        ? (uploads.xrd?.parsed_at || uploads.xrd?.uploaded_at
-            ? `已上传 ${this.formatDateTime(uploads.xrd?.parsed_at || uploads.xrd?.uploaded_at)}`
-            : "XRD 批次已完成")
-        : xrdFailed
-          ? this.uploadFailureDetail(uploads.xrd, "XRD")
-          : prepComplete
-            ? "并行表征已开放，等待 XRD 上传"
-            : "制备完成后开放";
-
-      const edsDetail = edsComplete
-        ? (uploads.eds?.parsed_at || uploads.eds?.uploaded_at
-            ? `已上传 ${this.formatDateTime(uploads.eds?.parsed_at || uploads.eds?.uploaded_at)}`
-            : "EDS 批次已完成")
-        : edsFailed
-          ? this.uploadFailureDetail(uploads.eds, "EDS")
-          : prepComplete
-            ? "并行表征已开放，等待 EDS 上传"
-            : "制备完成后开放";
-
-      const nanoDetail =
-        nanoComplete
-          ? (uploads.nanoindentation?.parsed_at || uploads.nanoindentation?.uploaded_at
-              ? `已上传 ${this.formatDateTime(uploads.nanoindentation?.parsed_at || uploads.nanoindentation?.uploaded_at)}`
-              : "纳米压痕批次已完成")
-          : nanoFailed
-            ? this.uploadFailureDetail(uploads.nanoindentation, "纳米压痕")
-            : prepComplete
-              ? "并行表征已开放，等待纳米压痕上传"
-              : "制备完成后开放";
-
-      const inferenceDetail = backendInferenceFailed
-        ? backendInferenceFailureText || "模型推理未生成下一轮候选"
-        : inferenceTriggered
-        ? autoDispatch.next_round_index
-          ? `模型已调用，并已派发第 ${autoDispatch.next_round_index} 轮候选`
-          : "模型已调用，系统已基于完整反馈触发下一轮候选"
-        : inferenceScheduled
-          ? (backendInference?.scheduled_for || autoDispatch.scheduled_for)
-            ? `模型已完成，下一轮候选计划于 ${this.formatDateTime(backendInference?.scheduled_for || autoDispatch.scheduled_for)} 自动派发`
-            : "模型已完成，下一轮候选已排队等待自动派发"
-        : pendingHandoff && handoffDispatchPayload.mat_model_candidate_rank !== null &&
-            handoffDispatchPayload.mat_model_candidate_rank !== undefined
-          ? `模型已完成本轮刷新，并已派发第 ${this.executionRound(pendingHandoff)} 轮候选 #${handoffDispatchPayload.mat_model_candidate_rank}`
-        : pendingHandoff && handoffDispatchPayload.mat_model_online_refresh_applied
-          ? `模型已完成本轮刷新，并已派发第 ${this.executionRound(pendingHandoff)} 轮候选`
-        : execution.status === "awaiting_feedback" && dispatchedCandidateReady
-          ? `上一轮模型已完成，本轮已载入候选 #${dispatchPayload.mat_model_candidate_rank}`
-        : execution.status === "awaiting_feedback" && dispatchedModelRefreshApplied
-          ? "上一轮模型已完成，本轮已载入最新刷新结果"
-        : inferenceCandidateReady
-          ? `模型已完成本轮刷新，候选 #${recommendationPayload.mat_model_candidate_rank} 已生成`
-        : inferenceRefreshApplied
-            ? "模型已完成本轮刷新，结果已回到调度决策层"
-        : failedCharacterizations.length
-          ? `${failedCharacterizations.join(" / ")} 上传失败，需重新上传后再继续`
-        : inferenceUnlocked
-          ? "三个表征已全部满足，模型正在推理中"
-        : characterizationUploadedCount === 3
-            ? "三项表征已全部上传，等待模型推理启动"
-        : prepComplete
-            ? `待 ${missingCharacterizations.join(" / ")} 全部完成`
-            : "制备完成并收齐三项表征后解锁";
-
-      const linkStatusFromBranch = (nodeStatus, isComplete) => {
+      const linkStatusFromBranch = ({ failed, complete }) => {
         if (!prepComplete) {
           return "pending";
         }
-        if (nodeStatus === "failed") {
+        if (failed) {
           return "failed";
         }
-        if (isComplete) {
-          return "completed";
-        }
-        return nodeStatus === "triggered" ? "triggered" : "current";
+        return complete ? "completed" : "current";
       };
-
-      const linkStatusToInference = (nodeStatus, isComplete) => {
-        if (inferenceTriggered) {
-          return "completed";
-        }
-        if (nodeStatus === "failed") {
-          return "failed";
-        }
-        if (inferenceUnlocked && isComplete) {
-          return "completed";
-        }
-        return "pending";
-      };
-
-      const xrdNodeStatus = xrdFailed
-        ? "failed"
-        : xrdComplete
-          ? "completed"
-          : "pending";
-      const edsNodeStatus = edsFailed
-        ? "failed"
-        : edsComplete
-          ? "completed"
-          : "pending";
-      const nanoNodeStatus = nanoFailed
-        ? "failed"
-        : nanoComplete
-          ? "completed"
-          : "pending";
 
       return {
         summary: !prepComplete
           ? "等待制备节点完成后，三个表征节点并行开放"
           : failedCharacterizations.length
-            ? `${failedCharacterizations.join(" / ")} 上传失败，当前轮次已中断`
-          : backendInferenceFailed
-            ? "三个表征已齐套，但模型未生成下一轮候选"
-          : inferenceTriggered
-            ? "三个表征已齐套，模型推理已调用并完成下一轮派发"
-            : inferenceScheduled
-              ? "三个表征已齐套，模型推理已完成，下一轮候选正在等待自动派发"
-            : pendingHandoff && inferenceCandidateReady
-              ? "三个表征已齐套，模型推理已完成并生成下一轮候选"
-            : execution.status === "awaiting_feedback" && inferenceCandidateReady
-              ? "模型推理已完成，当前轮次就是模型派发出的候选批次"
-            : inferenceInvoked
-              ? "三个表征已齐套，模型推理已调用"
-            : inferenceUnlocked
-              ? "三个表征已齐套，模型推理已解锁"
-              : characterizationUploadedCount === 3
-                ? "三项表征已全部上传，等待模型推理启动"
-                : `并行表征结果已完成 ${characterizationCompleteCount}/3，待 ${missingCharacterizations.join(" / ")}`,
+            ? `${failedCharacterizations.join(" / ")} 上传失败`
+            : feedbackReady
+              ? "三项表征反馈已齐套"
+              : `并行表征结果已完成 ${characterizationCompleteCount}/${characterizations.length}`,
         hint: !prepComplete
-          ? "制备是开始节点；XRD、EDS、纳米压痕没有先后约束。"
+          ? "制备完成后可并行上传表征数据。"
           : failedCharacterizations.length
-            ? "上传失败不会自动推进；重新上传成功后，系统会继续解析并恢复门控推进。"
-          : backendInferenceFailed
-            ? backendInferenceFailureText || "后端已记录模型推理失败，需要先修复调度策略或模型刷新条件。"
-          : inferenceTriggered
-            ? "系统已用本轮闭环结果完成模型调用，并衔接下一轮候选。"
-            : inferenceScheduled
-              ? "模型结果已经写回，系统会在设定延迟后自动切到下一轮。"
-            : pendingHandoff && inferenceCandidateReady
-              ? "当前门控图展示的是刚完成的上一轮；新一轮候选已经生成并等待上传。"
-            : execution.status === "awaiting_feedback" && inferenceCandidateReady
-              ? "当前正在执行的这一轮，就是上一轮模型推理后自动派发出来的候选。"
-            : inferenceCandidateReady
-              ? "模型已完成本轮刷新，下一轮候选已经生成。"
-              : inferenceRefreshApplied
-                ? "模型已完成本轮刷新，当前等待调度决策写回。"
-            : inferenceUnlocked
-              ? "三个表征完全满足以后，才能进入模型推理节点。"
-              : characterizationUploadedCount === 3
-                ? "当前三项表征已经全部上传，系统将继续推进模型推理。"
-                : `当前仍缺 ${missingCharacterizations.join(" / ")}；三项表征全部满足以后，才会进入模型推理。`,
-        gateStatus,
-        gateLabel:
-          gateStatus === "triggered"
-            ? "门已通过"
-            : gateStatus === "open"
-              ? "门已打开"
-              : "表征实验未结束",
+            ? "重新上传失败的表征数据后继续。"
+            : feedbackReady
+              ? "本轮制备和表征数据已回写。"
+              : `等待 ${missingCharacterizations.join(" / ")} 上传。`,
+        gateStatus: feedbackReady ? "open" : "locked",
+        gateLabel: feedbackReady ? "表征反馈已齐套" : "表征实验未结束",
         nodes: [
           {
             code: "magnetron_sputtering",
-            slot: "start",
             short: "制备",
             title: "制备",
             status: prepComplete ? "completed" : "current",
             stateLabel: prepComplete ? "已完成" : "进行中",
             componentId: components.magnetron_sputtering?.component_id || "",
             detail: prepDetail,
-            isStart: true,
-            isInference: false,
           },
-          {
-            code: "xrd",
-            slot: "xrd",
-            short: "XRD",
-            title: "XRD 表征",
-            status: xrdNodeStatus,
-            stateLabel: xrdFailed ? "上传失败" : xrdComplete ? "已完成" : xrdUploaded ? "上传成功" : prepComplete ? "待上传" : "未开放",
-            componentId: components.xrd?.component_id || "",
-            detail: xrdDetail,
-            isStart: false,
-            isInference: false,
-          },
-          {
-            code: "eds",
-            slot: "eds",
-            short: "EDS",
-            title: "EDS 表征",
-            status: edsNodeStatus,
-            stateLabel: edsFailed ? "上传失败" : edsComplete ? "已完成" : edsUploaded ? "上传成功" : prepComplete ? "待上传" : "未开放",
-            componentId: components.eds?.component_id || "",
-            detail: edsDetail,
-            isStart: false,
-            isInference: false,
-          },
-          {
-            code: "nanoindentation",
-            slot: "nano",
-            short: "纳米压痕",
-            title: "纳米压痕",
-            status: nanoNodeStatus,
-            stateLabel: nanoFailed ? "上传失败" : nanoComplete ? "已完成" : nanoUploaded ? "上传成功" : prepComplete ? "待上传" : "未开放",
-            componentId: components.nanoindentation?.component_id || "",
-            detail: nanoDetail,
-            isStart: false,
-            isInference: false,
-          },
-          {
-            code: "model_inference",
-            slot: "inference",
-            short: "MAT",
-            title: "模型推理",
-            status: currentRoundAwaitingPredictionStart ? "pending" : backendInferenceFailed ? "failed" : inferenceCompleted ? "completed" : inferenceUnlocked ? "current" : "pending",
-            stateLabel: currentRoundAwaitingPredictionStart ? "待预测开始" : backendInferenceFailed ? "推理失败" : inferenceCompleted ? "待预测开始" : inferenceUnlocked ? "推理中" : "待预测开始",
-            componentId: "",
-            detail: inferenceDetail,
-            isStart: false,
-            isInference: true,
-          },
+          ...characterizations.map(({ code, label, title, complete, failed, upload, waitingText, completedText }) => {
+            let detail = prepComplete ? `并行表征已开放，${waitingText}` : "制备完成后开放";
+            if (complete) {
+              const timestamp = upload?.parsed_at || upload?.uploaded_at;
+              detail = timestamp ? `已上传 ${this.formatDateTime(timestamp)}` : completedText;
+            } else if (failed) {
+              detail = this.uploadFailureDetail(upload, label);
+            }
+            return {
+              code,
+              short: label,
+              title,
+              status: failed ? "failed" : complete ? "completed" : "pending",
+              stateLabel: failed ? "上传失败" : complete ? "已完成" : prepComplete ? "待上传" : "未开放",
+              componentId: components[code]?.component_id || "",
+              detail,
+            };
+          }),
         ],
         links: [
-          { key: "start-xrd", lane: "branch", x1: 18, y1: 50, x2: 48, y2: 18, status: linkStatusFromBranch(xrdNodeStatus, xrdComplete) },
-          { key: "start-eds", lane: "branch", x1: 18, y1: 50, x2: 48, y2: 50, status: linkStatusFromBranch(edsNodeStatus, edsComplete) },
-          { key: "start-nano", lane: "branch", x1: 18, y1: 50, x2: 48, y2: 82, status: linkStatusFromBranch(nanoNodeStatus, nanoComplete) },
-          { key: "xrd-inference", lane: "gate", x1: 52, y1: 18, x2: 82, y2: 50, status: linkStatusToInference(xrdNodeStatus, xrdComplete) },
-          { key: "eds-inference", lane: "gate", x1: 52, y1: 50, x2: 82, y2: 50, status: linkStatusToInference(edsNodeStatus, edsComplete) },
-          { key: "nano-inference", lane: "gate", x1: 52, y1: 82, x2: 82, y2: 50, status: linkStatusToInference(nanoNodeStatus, nanoComplete) },
+          ...characterizations.map((item) => ({
+            key: `start-${item.linkKey}`, lane: "branch",
+            x1: 18, y1: 50, x2: 48, y2: item.linkY,
+            status: linkStatusFromBranch(item),
+          })),
+          ...characterizations.map((item) => ({
+            key: `${item.linkKey}-gate`, lane: "gate",
+            x1: 52, y1: item.linkY, x2: 82, y2: 50,
+            status: item.failed ? "failed" : item.complete ? "completed" : "pending",
+          })),
         ],
       };
-    },
-
-    executionMonitorNodes(execution) {
-      return this.executionMonitor(execution)?.nodes || [];
-    },
-
-    executionMonitorLinks(execution) {
-      return this.executionMonitor(execution)?.links || [];
     },
 
     executionMonitorGateStatus(execution) {
@@ -1712,219 +626,18 @@ const appOptions = {
       return this.executionMonitor(execution)?.gateLabel || "表征实验未结束";
     },
 
-    nodeShortLabel(code) {
-      const labels = {
-        magnetron_sputtering: "制备",
-        xrd: "XRD",
-        eds: "EDS",
-        nanoindentation: "纳米压痕",
-      };
-      return labels[code] || code;
-    },
-
-    nodeStatusLabel(status) {
-      const labels = {
-        completed: "已完成",
-        current: "进行中",
-        triggered: "已触发",
-        failed: "失败",
-        pending: "未开始",
-      };
-      return labels[status] || status;
-    },
-
-    executionNodeDetail(code, status, observation, uploadState) {
-      const uploadStatus = this.normalizedUploadStatus(uploadState);
-      if (code === "magnetron_sputtering") {
-        if (observation.deposition_sample_id) {
-          return `样品 ${observation.deposition_sample_id}`;
-        }
-        if (observation.sputter_run_id) {
-          return `Run ${observation.sputter_run_id}`;
-        }
-        return status === "current" ? "等待制备结果回写" : "待开始制备";
+    legacyCharacterizationHasResult(code, observation, uploadState) {
+      if (uploadState?.uploaded_at || this.normalizedUploadStatus(uploadState) === "parsed") {
+        return true;
       }
-
       if (code === "xrd") {
-        if (uploadState?.uploaded_at || uploadStatus === "parsed" || observation.xrd_phase) {
-          return uploadState.uploaded_at || uploadState.parsed_at
-            ? `已上传 ${this.formatDateTime(uploadState.uploaded_at || uploadState.parsed_at)}`
-            : "XRD 批次已完成";
-        }
-        if (uploadStatus === "failed") {
-          return this.uploadFailureDetail(uploadState, "XRD");
-        }
-        return status === "triggered" ? "等待 XRD 上传" : status === "current" ? "等待 XRD 上传" : "待前序节点完成";
+        return Boolean(observation.xrd_phase);
       }
-
-      if (code === "eds") {
-        if (uploadState?.uploaded_at || uploadStatus === "parsed" || this.hasMeasuredComposition(observation)) {
-          return uploadState.uploaded_at || uploadState.parsed_at
-            ? `已上传 ${this.formatDateTime(uploadState.uploaded_at || uploadState.parsed_at)}`
-            : "EDS 批次已完成";
-        }
-        if (uploadStatus === "failed") {
-          return this.uploadFailureDetail(uploadState, "EDS");
-        }
-        return status === "triggered" ? "等待 EDS 上传" : status === "current" ? "等待 EDS 上传" : "待前序节点完成";
-      }
-
-      if (code === "nanoindentation") {
-        if (
-          uploadState?.uploaded_at ||
-          uploadStatus === "parsed" ||
-          (observation.hardness_gpa !== undefined && observation.hardness_gpa !== null)
-        ) {
-          return uploadState.uploaded_at || uploadState.parsed_at
-            ? `已上传 ${this.formatDateTime(uploadState.uploaded_at || uploadState.parsed_at)}`
-            : "纳米压痕批次已完成";
-        }
-        if (uploadStatus === "failed") {
-          return this.uploadFailureDetail(uploadState, "纳米压痕");
-        }
-        return status === "triggered" ? "等待纳米压痕上传" : status === "current" ? "等待纳米压痕上传" : "待前序节点完成";
-      }
-
-      return status === "completed" ? "已完成" : "等待中";
-    },
-
-    executionVisualNodes(execution) {
-      const workflow = this.executionWorkflow(execution);
-      const uploads = this.executionInstrumentStateMap(execution);
-      const observation = this.executionObservation(execution);
-      const components = this.instrumentComponents(execution.dispatch_payload || {});
-
-      return (workflow.steps || []).map((step, index) => {
-        const component = Object.values(components).find(
-          (item) => item.step_code === step.code || item.instrument_code === step.code
-        );
-        const uploadState = uploads[step.code] || {};
-        const uploadStatus = this.normalizedUploadStatus(uploadState);
-        const isCharacterization = ["xrd", "eds", "nanoindentation"].includes(step.code);
-        const hasCharacterizationResult =
-          step.code === "xrd"
-            ? Boolean(uploadState?.uploaded_at || uploadStatus === "parsed" || observation.xrd_phase)
-            : step.code === "eds"
-              ? Boolean(uploadState?.uploaded_at || uploadStatus === "parsed" || this.hasMeasuredComposition(observation))
-              : step.code === "nanoindentation"
-                ? Boolean(
-                    uploadState?.uploaded_at ||
-                    uploadStatus === "parsed" ||
-                    (observation.hardness_gpa !== undefined && observation.hardness_gpa !== null)
-                  )
-                : false;
-        const displayStatus =
-          isCharacterization && uploadStatus === "failed"
-            ? "failed"
-            : isCharacterization && hasCharacterizationResult
-              ? "completed"
-              : isCharacterization
-                ? "pending"
-                : step.status || "pending";
-        return {
-          code: step.code,
-          isStart: index === 0,
-          short: this.nodeShortLabel(step.code),
-          title: step.title,
-          status: displayStatus,
-          componentId: component?.component_id || "",
-          detail: this.executionNodeDetail(step.code, displayStatus, observation, uploadState),
-        };
-      });
-    },
-
-    inferenceFlowStatus(execution) {
-      const gate = this.executionInferenceGate(execution);
-      if (gate.status === "triggered") {
-        return "completed";
-      }
-      if (gate.status === "open") {
-        return "current";
-      }
-      return "pending";
+      return this.instrumentObservationParsed(code, observation);
     },
 
     executionFlowNodes(execution) {
-      if (execution?.workflow_runtime?.graph) return runtimeToMonitor(execution.workflow_runtime).nodes;
-      if (execution?.dispatch_payload?.workflow_version_id) return [];
-      const gate = this.executionInferenceGate(execution);
-      return [
-        ...this.executionVisualNodes(execution),
-        {
-          code: "model_inference",
-          isStart: false,
-          isInference: true,
-          short: "MAT",
-          title: "模型推理",
-          status: this.inferenceFlowStatus(execution),
-          componentId: "",
-          detail: gate.detail,
-        },
-      ];
-    },
-
-    executionInferenceGate(execution) {
-      const workflow = this.executionWorkflow(execution);
-      const missingSteps = workflow.missing_steps || [];
-      const autoDispatch = this.executionAutoDispatch(execution);
-
-      if (autoDispatch.triggered) {
-        return {
-          status: "triggered",
-          title: "下一轮模型推理已触发",
-          detail: autoDispatch.next_round_index
-            ? `系统已派发第 ${autoDispatch.next_round_index} 轮候选`
-            : "系统已基于完整反馈触发下一轮候选",
-        };
-      }
-
-      if (this.executionClosedLoopReady(execution) || workflow.is_complete) {
-        return {
-          status: "open",
-          title: "模型推理已解锁",
-          detail: "三项表征已经齐套，本轮结果可进入下一轮模型推理",
-        };
-      }
-
-      const characterizationMissing = missingSteps
-        .filter((item) => ["xrd", "eds", "nanoindentation"].includes(item.code))
-        .map((item) => item.title);
-
-      if (characterizationMissing.length) {
-        return {
-          status: "locked",
-          title: "模型推理已锁定",
-          detail: `需先完成 ${characterizationMissing.join(" / ")}`,
-        };
-      }
-
-      return {
-        status: "locked",
-        title: "模型推理已锁定",
-        detail: "需先完成本轮四个实验节点",
-      };
-    },
-
-    recommendationChips(recommendation) {
-      const payload = recommendation.suggested_payload || {};
-      return [
-        payload.target_hardness_gpa ? `目标硬度 ${payload.target_hardness_gpa} GPa` : null,
-        payload.model_version ? `模型 ${payload.model_version}` : null,
-        payload.mat_model_predicted_hardness_gpa
-          ? `预测硬度 ${payload.mat_model_predicted_hardness_gpa} GPa`
-          : null,
-        payload.mat_model_selection_role_label
-          ? `批次角色 ${payload.mat_model_selection_role_label}`
-          : null,
-        payload.next_action ? `下一动作 ${payload.next_action}` : null,
-        ...this.optimizationChips(payload),
-      ].filter(Boolean);
-    },
-
-    recommendationIntervalRows(recommendation) {
-      return this.intervalRowsFromSpace(
-        recommendation?.suggested_payload?.predicted_composition_space || null
-      );
+      return this.executionMonitor(execution)?.nodes || [];
     },
 
     observationText(execution) {
@@ -1935,312 +648,97 @@ const appOptions = {
       if (observation.deposition_sample_id) {
         segments.push("样品已制备");
       }
-      if (uploads.xrd?.uploaded_at || this.normalizedUploadStatus(uploads.xrd) === "parsed" || observation.xrd_phase) {
-        segments.push("结构批次已上传");
-      }
-      if (
-        uploads.eds?.uploaded_at ||
-        this.normalizedUploadStatus(uploads.eds) === "parsed" ||
-        this.hasMeasuredComposition(observation)
-      ) {
-        segments.push("成分批次已上传");
-      }
-      if (
-        uploads.nanoindentation?.uploaded_at ||
-        this.normalizedUploadStatus(uploads.nanoindentation) === "parsed" ||
-        (observation.hardness_gpa !== undefined && observation.hardness_gpa !== null)
-      ) {
-        segments.push("硬度批次已上传");
+      for (const [code, instrument] of legacyCharacterizations) {
+        if (this.legacyCharacterizationHasResult(code, observation, uploads[code])) {
+          segments.push(instrument.timelineText);
+        }
       }
       return segments.join(" | ") || "尚无结构化观测";
     },
 
-    applyModelSpace(modelSpace) {
-      this.modelSpace = modelSpace;
-      const center =
-        modelSpace?.center_composition_at_percent ||
-        modelSpace?.predicted_composition_space?.center_composition_at_percent ||
-        {};
-      Object.assign(this.scheduleForm, {
-        model_version: modelSpace?.model_version || this.scheduleForm.model_version,
-        ti_at: center.ti_at ?? this.scheduleForm.ti_at,
-        zr_at: center.zr_at ?? this.scheduleForm.zr_at,
-        nb_at: center.nb_at ?? this.scheduleForm.nb_at,
-        v_at: center.v_at ?? this.scheduleForm.v_at,
-      });
-    },
-
-    validateModelSpace() {
-      if (!this.modelSpace?.predicted_composition_space || !this.modelSpace?.predicted_batch_plan) {
-        throw new Error("当前未加载 mat_model 预测空间，不能创建高通量批次调度");
-      }
-      return true;
-    },
-
-    generatedSampleBatch() {
-      return `TZNV-${buildCompactTimestamp()}`;
-    },
-
-    generatedScheduleName(sampleBatch) {
-      return `TiZrNbV-hardness-${sampleBatch}`;
-    },
-
-    buildSchedulePayload() {
-      this.validateModelSpace();
-      const sampleBatch = this.scheduleForm.sample_batch.trim() || this.generatedSampleBatch();
-      const center =
-        this.modelSpace.center_composition_at_percent ||
-        this.modelSpace.predicted_composition_space.center_composition_at_percent ||
-        {};
-
-      return compactObject({
-        material_system: this.scheduleForm.material_system.trim(),
-        sample_batch: sampleBatch,
-        model_version: String(this.modelSpace.model_version || this.scheduleForm.model_version || "").trim(),
-        substrate: this.scheduleForm.substrate.trim(),
-        deposition_chamber: this.scheduleForm.deposition_chamber.trim(),
-        sputter_component_id:
-          this.scheduleForm.sputter_component_id.trim() ||
-          this.scheduleForm.deposition_chamber.trim(),
-        xrd_component_id: this.scheduleForm.xrd_component_id.trim(),
-        eds_component_id: this.scheduleForm.eds_component_id.trim(),
-        nanoindentation_component_id: this.scheduleForm.nanoindentation_component_id.trim(),
-        objective: this.scheduleForm.objective.trim(),
-        measurement_metric: this.scheduleForm.measurement_metric.trim(),
-        optimize_goal: this.scheduleForm.optimize_goal,
-        ti_at: toOptionalNumber(center.ti_at),
-        zr_at: toOptionalNumber(center.zr_at),
-        nb_at: toOptionalNumber(center.nb_at),
-        v_at: toOptionalNumber(center.v_at),
-        predicted_composition_space: this.modelSpace.predicted_composition_space,
-        predicted_batch_plan: this.modelSpace.predicted_batch_plan,
-        composition_summary: this.modelSpace.summary,
-        high_throughput_batch_size: this.modelSpace.predicted_batch_plan.total_samples,
-        high_throughput_grid_rows: this.modelSpace.predicted_batch_plan.rows,
-        high_throughput_grid_cols: this.modelSpace.predicted_batch_plan.cols,
-        target_hardness_gpa: toOptionalNumber(this.scheduleForm.target_hardness_gpa),
-        target_metric_value: toOptionalNumber(this.scheduleForm.target_hardness_gpa),
-        composition_tolerance_at: toOptionalNumber(this.scheduleForm.composition_tolerance_at),
-        notes: this.scheduleForm.notes.trim(),
-      });
-    },
-
-    buildScheduleRequestBody() {
-      const payload = this.buildSchedulePayload();
-      const sampleBatch = payload.sample_batch || this.generatedSampleBatch();
-      return {
-        name: this.scheduleForm.name.trim() || this.generatedScheduleName(sampleBatch),
-        description: payload.notes || "",
-        target: this.scheduleForm.target.trim() || "materials/sputter-cluster-01",
-        payload,
-        base_interval_seconds: toNumber(this.scheduleForm.base_interval_seconds),
-        min_interval_seconds: toNumber(this.scheduleForm.min_interval_seconds),
-        max_interval_seconds: toNumber(this.scheduleForm.max_interval_seconds),
-        retry_delay_seconds: toNumber(this.scheduleForm.retry_delay_seconds),
-        feedback_timeout_seconds: toNumber(this.scheduleForm.feedback_timeout_seconds),
-        max_consecutive_failures: toNumber(this.scheduleForm.max_consecutive_failures),
-        priority: toNumber(this.scheduleForm.priority),
-        start_in_seconds: toNumber(this.scheduleForm.start_in_seconds),
-      };
-    },
-
-    feedbackCompositionTotalText(executionId) {
-      const draft = this.feedbackDrafts[executionId];
-      if (!draft) {
-        return "0.0 at.%";
-      }
-      const total =
-        safeNumber(draft.eds_ti_at) +
-        safeNumber(draft.eds_zr_at) +
-        safeNumber(draft.eds_nb_at) +
-        safeNumber(draft.eds_v_at);
-      return `${total.toFixed(1)} at.%`;
-    },
-
-    buildMeasuredComposition(draft) {
-      const values = [
-        draft.eds_ti_at,
-        draft.eds_zr_at,
-        draft.eds_nb_at,
-        draft.eds_v_at,
-      ];
-      const hasAny = values.some((item) => item !== "");
-      if (!hasAny) {
-        return null;
-      }
-      const hasAll = values.every((item) => item !== "");
-      if (!hasAll) {
-        throw new Error("EDS Ti/Zr/Nb/V 成分必须完整填写");
-      }
-      const measured = {
-        ti_at: toNumber(draft.eds_ti_at),
-        zr_at: toNumber(draft.eds_zr_at),
-        nb_at: toNumber(draft.eds_nb_at),
-        v_at: toNumber(draft.eds_v_at),
-      };
-      const total = measured.ti_at + measured.zr_at + measured.nb_at + measured.v_at;
-      if (Math.abs(total - 100) > 0.5) {
-        throw new Error("EDS 实测 Ti/Zr/Nb/V at% 总和必须接近 100");
-      }
-      return measured;
-    },
-
-    buildInstrumentUploadObservation(execution, instrumentCode, draft) {
-      if (instrumentCode === "magnetron_sputtering") {
-        if (!draft.deposition_sample_id.trim() && !draft.sputter_run_id.trim()) {
-          throw new Error("请先填写样品编号或溅射 Run ID");
-        }
-        return compactObject({
-          deposition_sample_id: draft.deposition_sample_id.trim(),
-          sputter_run_id: draft.sputter_run_id.trim(),
-          deposition_completed: true,
-          deposition_note: draft.note.trim(),
-        });
-      }
-
-      if (instrumentCode === "xrd") {
-        if (!draft.xrd_phase.trim() && !draft.xrd_note.trim()) {
-          throw new Error("请先填写 XRD 相结构或备注");
-        }
-        return compactObject({
-          xrd_phase: draft.xrd_phase.trim(),
-          xrd_note: draft.xrd_note.trim(),
-        });
-      }
-
-      if (instrumentCode === "eds") {
-        const measured = this.buildMeasuredComposition(draft);
-        if (!measured) {
-          throw new Error("请先填写完整的 EDS Ti/Zr/Nb/V 成分");
-        }
-        return compactObject({
-          measured_composition_at_percent: measured,
-          eds_ti_at: measured.ti_at,
-          eds_zr_at: measured.zr_at,
-          eds_nb_at: measured.nb_at,
-          eds_v_at: measured.v_at,
-          eds_note: draft.note.trim(),
-        });
-      }
-
-      if (instrumentCode === "nanoindentation") {
-        if (draft.hardness_gpa === "" || draft.hardness_gpa === null || draft.hardness_gpa === undefined) {
-          throw new Error("请先填写纳米压痕硬度");
-        }
-        return compactObject({
-          hardness_gpa: toOptionalNumber(draft.hardness_gpa),
-          indentation_note: draft.note.trim(),
-        });
-      }
-
-      throw new Error(`未知仪器类型: ${instrumentCode}`);
-    },
-
-    syncFeedbackDrafts() {
-      const nextDrafts = {};
-      for (const execution of this.pendingExecutions) {
-        const schedule = this.findSchedule(execution.schedule_id);
-        nextDrafts[execution.id] = {
-          ...feedbackDraftDefaults(execution, schedule),
-          ...(this.feedbackDrafts[execution.id] || {}),
-        };
-      }
-      this.feedbackDrafts = nextDrafts;
-    },
-
     syncAutoRefresh() {
-      if (this.refreshTimer) {
-        clearInterval(this.refreshTimer);
-        this.refreshTimer = null;
-      }
-      if (this.autoRefreshEnabled && !this.isWorkflowBuilderMode) {
-        this.refreshTimer = setInterval(() => {
+      this.refreshTimer?.stop();
+      this.refreshTimer = null;
+      if (this.autoRefreshEnabled && !this.isSessionHomeMode && !this.isPlanningMode && !this.isWorkflowBuilderMode && !this.isWorkflowManagementMode && !this.isAssistantSettingsMode) {
+        this.refreshTimer = pollWhileVisible(() => {
           if (this.isExecutionDetailMode) {
             void this.refreshExecutionDetail();
-          } else {
+          } else if (!this.dashboardRefresh) {
             void this.refreshDashboard();
           }
         }, 12000);
       }
     },
 
-    async api(url, options = {}) {
-      const response = await fetch(url, {
-        headers: {
-          "Content-Type": "application/json",
-          ...(options.headers || {}),
-        },
-        ...options,
-      });
-
-      if (!response.ok) {
-        let message = `请求失败: ${response.status}`;
-        try {
-          const detail = await response.json();
-          message = detail.detail || message;
-        } catch (error) {
-          message = response.statusText || message;
-        }
-        throw new Error(message);
-      }
-
-      return response.json();
-    },
+    api: requestJson,
 
     async refreshDashboard() {
+      const request = Symbol();
+      this.dashboardRefresh = request;
       try {
-        const [schedules, executions, pendingExecutions, recommendations, modelSpace] =
-          await Promise.all([
-            this.api("/api/v1/schedules"),
-            this.api("/api/v1/executions?limit=24"),
-            this.api("/api/v1/executions?status=awaiting_feedback&limit=12"),
-            this.api("/api/v1/recommendations?limit=12"),
-            this.api("/api/v1/mat-model/space").catch(() => null),
-          ]);
+        const results = await Promise.allSettled([
+          this.api("/api/v1/schedules"),
+          this.api("/api/v1/executions?limit=24"),
+          this.api("/api/v1/executions?status=awaiting_feedback&limit=12"),
+        ]);
 
-        this.schedules = schedules;
-        this.executions = executions;
-        this.pendingExecutions = pendingExecutions;
-        this.recommendations = recommendations;
-        if (executions.some(execution => execution.workflow_runtime || execution.dispatch_payload?.workflow_version_id)) {
-          this.workflowHealth = await workflowApi.health().catch(() => null);
+        if (this.dashboardRefresh !== request) return;
+        const keys = ["schedules", "executions", "pendingExecutions"];
+        results.forEach((result, index) => {
+          if (result.status === "fulfilled") this[keys[index]] = result.value;
+        });
+        const failed = results.filter(result => result.status === "rejected");
+        if (failed.length) {
+          const message = failed.length === results.length ? "同步失败" : "部分数据加载失败";
+          const reasons = [...new Set(failed.map(result => result.reason.message))].join("，");
+          this.setMessage(`${message}（${reasons}），已保留最近成功的数据。`, "error");
+        } else if (this.message?.tone === "error") {
+          this.setMessage("数据已同步。");
         }
-        if (modelSpace) {
-          this.applyModelSpace(modelSpace);
-        } else {
-          this.modelSpace = null;
-        }
-        this.syncActiveTargetHardnessDraft();
-        this.syncFeedbackDrafts();
+        if (failed.length === results.length) return;
         this.lastUpdatedAt = new Date();
+        if ([...this.executions, ...this.pendingExecutions].some(execution => execution.workflow_runtime || execution.dispatch_payload?.workflow_version_id)) {
+          const health = await workflowApi.health().catch(() => null);
+          if (this.dashboardRefresh === request) this.workflowHealth = health;
+        }
       } catch (error) {
-        this.setMessage(error.message, "error");
+        if (this.dashboardRefresh === request) this.setMessage(error.message, "error");
+      } finally {
+        if (this.dashboardRefresh === request) this.dashboardRefresh = null;
       }
     },
 
     async refreshExecutionDetail() {
-      if (!this.detailRunId) {
-        return;
-      }
-
-      this.detailLoading = true;
+      const runId = this.detailRunId;
+      if (!runId || this.loadingDetailRunId === runId) return;
+      const panel = this.$refs?.runContext;
+      if (panel && panel.runId === runId) void panel.refresh();
+      const epoch = ++this.detailRefreshEpoch;
+      const isCurrent = () => this.detailRunId === runId && this.detailRefreshEpoch === epoch;
+      this.loadingDetailRunId = runId;
+      const key = encodeURIComponent(runId);
       try {
         const [detail, samplePlan, schedules] = await Promise.all([
-          this.api(`/api/v1/runs/${this.detailRunId}`),
-          this.api(`/api/v1/executions/${this.detailRunId}/sample-plan`).catch(() => null),
+          this.api(`/api/v1/runs/${key}`),
+          this.api(`/api/v1/executions/${key}/sample-plan`).catch(() => null),
           this.api("/api/v1/schedules").catch(() => []),
         ]);
+        if (!isCurrent()) return;
+        if (detail.execution?.id !== runId) throw new Error("详情与当前运行不匹配");
+        if (this.executionDetail?.execution?.id !== runId) this.workflowHealth = null;
         this.executionDetail = detail;
-        if (detail.execution?.workflow_runtime || detail.execution?.dispatch_payload?.workflow_version_id) {
-          this.workflowHealth = await workflowApi.health().catch(() => null);
-        }
         this.executionSamplePlan = samplePlan;
         this.schedules = schedules;
         this.lastUpdatedAt = new Date();
+        if (this.message?.tone === "error") this.setMessage("数据已同步。");
+        if (detail.execution?.workflow_runtime || detail.execution?.dispatch_payload?.workflow_version_id) {
+          const health = await workflowApi.health().catch(() => null);
+          if (isCurrent()) this.workflowHealth = health;
+        }
       } catch (error) {
-        this.setMessage(error.message, "error");
+        if (isCurrent()) this.setMessage(error.message, "error");
       } finally {
-        this.detailLoading = false;
+        if (this.detailRefreshEpoch === epoch) this.loadingDetailRunId = "";
       }
     },
 
@@ -2253,164 +751,41 @@ const appOptions = {
       window.open(url.toString(), "_blank", "noopener,noreferrer");
     },
 
-    goBack() {
-      window.history.back();
-    },
-
     async createSchedule() {
-      await this.runWithAction("schedule:create", async () => {
-        try {
-          const requestBody = this.buildScheduleRequestBody();
-          const shouldTriggerImmediately = Number(requestBody.start_in_seconds || 0) === 0;
-          const createdSchedule = await this.api("/api/v1/schedules", {
-            method: "POST",
-            body: JSON.stringify(requestBody),
-          });
-
-          if (shouldTriggerImmediately && createdSchedule?.id) {
-            try {
-              await this.api(`/api/v1/schedules/${createdSchedule.id}/trigger`, {
-                method: "POST",
-              });
-            } catch (error) {
-              const message = String(error?.message || "");
-              if (!message.includes("is waiting for feedback")) {
-                throw error;
-              }
-            }
-          }
-
-          this.scheduleForm.target_hardness_gpa = "";
-          this.scheduleForm.sample_batch = "";
-          await this.refreshDashboard();
-          this.setMessage(
-            shouldTriggerImmediately
-              ? "Ti-Zr-Nb-V 调度已创建并进入首轮执行。"
-              : "Ti-Zr-Nb-V 调度已创建，等待到达派发时间。",
-            "success"
-          );
-        } catch (error) {
-          this.setMessage(error.message, "error");
-        }
-      });
-    },
-
-    async saveActiveTargetHardness() {
-      const schedule = this.editableTargetSchedule;
-      if (!schedule) {
-        this.setMessage("当前没有可更新的活跃调度。", "error");
+      if (this.scheduleCreationPending) return;
+      const name = this.scheduleForm.name.trim();
+      const target = this.scheduleForm.target.trim();
+      const interval = Number(this.scheduleForm.interval);
+      if (!name || !target || !Number.isInteger(interval) || interval < 1 || interval > 604800) {
+        this.scheduleCreationMessage = { tone: "error", text: "请填写名称、派发目标及 1–604800 秒的整数间隔。" };
         return;
       }
 
-      await this.runWithAction(this.actionKey("target", schedule.id), async () => {
-        try {
-          const targetHardness = toOptionalNumber(this.activeTargetHardnessDraft);
-          if (
-            targetHardness === null ||
-            !Number.isFinite(targetHardness) ||
-            targetHardness <= 0
-          ) {
-            throw new Error("目标硬度必须是大于 0 的数值。");
-          }
-
-          const payload = {
-            ...this.schedulePayload(schedule),
-            target_hardness_gpa: targetHardness,
-            target_metric_value: targetHardness,
-          };
-
-          await this.api(`/api/v1/schedules/${schedule.id}`, {
-            method: "PATCH",
-            body: JSON.stringify({ payload }),
-          });
-          this.activeTargetHardnessDirty = false;
-          await this.refreshDashboard();
-          this.setMessage("目标硬度已更新，后续推荐和下一轮都会沿用这个值。", "success");
-        } catch (error) {
-          this.setMessage(error.message, "error");
-        }
-      });
-    },
-
-    async uploadInstrumentData(executionId, instrumentCode) {
-      const draft = this.feedbackDrafts[executionId];
-      if (!draft) {
-        this.setMessage("未找到反馈草稿。", "error");
-        return;
+      this.scheduleCreationPending = true;
+      this.scheduleCreationMessage = null;
+      try {
+        const schedule = await this.api("/api/v1/schedules", {
+          method: "POST",
+          body: JSON.stringify({
+            name,
+            target,
+            base_interval_seconds: interval,
+            start_in_seconds: interval,
+            retry_delay_seconds: Math.min(30, interval),
+          }),
+        });
+        this.scheduleForm.name = "";
+        this.scheduleForm.target = "";
+        this.scheduleCreationMessage = {
+          tone: "success",
+          text: `调度已创建，首次派发计划在 ${this.formatDateTime(schedule.next_run_at)}。`,
+        };
+        await this.refreshDashboard();
+      } catch (error) {
+        this.scheduleCreationMessage = { tone: "error", text: error.message };
+      } finally {
+        this.scheduleCreationPending = false;
       }
-      const execution = this.pendingExecutions.find((item) => item.id === executionId);
-      if (!execution) {
-        this.setMessage("未找到待上传执行。", "error");
-        return;
-      }
-
-      await this.runWithAction(this.actionKey(`upload:${instrumentCode}`, executionId), async () => {
-        try {
-          const observation = this.buildInstrumentUploadObservation(execution, instrumentCode, draft);
-          const result = await this.api("/api/v1/instrument-uploads", {
-            method: "POST",
-            body: JSON.stringify({
-              instrument_code: instrumentCode,
-              component_id: this.instrumentComponentId(execution, instrumentCode),
-              experiment_batch_id: this.executionBatch(execution),
-              collected_at: new Date().toISOString(),
-              observation,
-              note: draft.note.trim(),
-            }),
-          });
-          this.setMessage(
-            result.round_completed
-              ? "所有仪器数据已就绪，本轮实验已自动完成。"
-              : `${instrumentCode} 数据已上传，等待其余仪器数据。`,
-            "success"
-          );
-          await this.refreshDashboard();
-        } catch (error) {
-          this.setMessage(error.message, "error");
-        }
-      });
-    },
-
-    async runTick() {
-      await this.runWithAction("tick", async () => {
-        try {
-          const result = await this.api("/api/v1/engine/tick", { method: "POST" });
-          this.setMessage(
-            `完成一次调度扫描，派发 ${result.dispatched_count} 条执行，自动补超时 ${result.timed_out_count} 条。`,
-            "success"
-          );
-          await this.refreshDashboard();
-        } catch (error) {
-          this.setMessage(error.message, "error");
-        }
-      });
-    },
-
-    async triggerSchedule(scheduleId) {
-      await this.runWithAction(this.actionKey("trigger", scheduleId), async () => {
-        try {
-          await this.api(`/api/v1/schedules/${scheduleId}/trigger`, { method: "POST" });
-          this.setMessage("已手动触发实验。", "success");
-          await this.refreshDashboard();
-        } catch (error) {
-          this.setMessage(error.message, "error");
-        }
-      });
-    },
-
-    async toggleSchedule(scheduleId, action) {
-      await this.runWithAction(this.actionKey(action, scheduleId), async () => {
-        try {
-          await this.api(`/api/v1/schedules/${scheduleId}/${action}`, { method: "POST" });
-          this.setMessage(
-            action === "pause" ? "实验调度已暂停。" : "实验调度已恢复。",
-            "success"
-          );
-          await this.refreshDashboard();
-        } catch (error) {
-          this.setMessage(error.message, "error");
-        }
-      });
     },
   },
 };

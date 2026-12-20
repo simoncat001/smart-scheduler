@@ -173,7 +173,7 @@ class InstrumentUploadService:
             StateProjectionService(self.session).sync_execution(
                 execution,
                 campaign_id=None if campaign_id in (None, "") else str(campaign_id),
-                now=now,
+                now=now, record_context=True,
             )
             return InstrumentUploadResult(
                 execution=execution,
@@ -252,7 +252,7 @@ class InstrumentUploadService:
         StateProjectionService(self.session).sync_execution(
             execution,
             campaign_id=None if campaign_id in (None, "") else str(campaign_id),
-            now=now,
+            now=now, record_context=True,
         )
 
         if commit:

@@ -1,5 +1,7 @@
 # Workflow Foundation and Lightweight Kafka Runtime
 
+Workflow definitions, immutable versions and run state support PostgreSQL. The initialization command seeds the materials template idempotently. See [backend configuration and migration](../backend/README.md).
+
 Phase 3 scheduling integration is implemented; see
 [Workflow scheduling](workflow-scheduling.md). The historical phase-1/2 boundaries
 below remain recorded for context. Schedule/API isolation is no longer pending;
@@ -8,16 +10,15 @@ builder/domain-executor integration remains pending.
 
 ## Current Scope
 
-The user approved removing equipment resource control on 2026-10-10. Phase 2 adds
-lightweight node coordination and Kafka transport, without resource registration,
-capacity pools, device reservations or fencing. Device availability and safe
-execution belong to the receiving gateway. Existing resource mappings remain
-unused for compatibility; no existing resource tables or data are dropped.
+Phase 2 provides lightweight node coordination and Kafka transport.
+The [planning center](workflow-scheduling.md#智能调度中心) adds optional queueing
+and reservations for explicitly managed routes. Gateways retain responsibility
+for physical availability and safe execution.
 
 Phase 2 implements the backend services and explicit workers described in
 [Lightweight Kafka runtime](kafka-workflows.md). It does not yet connect the
 workflow engine to the application's legacy schedule dispatcher, HTTP uploads,
-model/parser execution or homepage. Do not activate production workflow bindings
+parser execution or homepage. Do not activate production workflow bindings
 until that isolation/integration phase is complete.
 
 ## Implemented
@@ -26,8 +27,10 @@ This first phase provides a versioned workflow definition layer. It does not
 replace the running legacy scheduler, publish Kafka commands, or add the visual
 builder yet. The current homepage and its themes are unchanged.
 
-- Seven registered node types: `instrument_task`, `data_upload`, `data_parse`,
-  `model_inference`, `condition`, `join`, and `manual_approval`.
+- Registered node types include `instrument_task`, `data_upload`, `data_collect`,
+  `data_parse`, `inference_analysis`, `condition`, `join`, and `manual_approval`.
+  The local `inference_analysis` node uses the configured assistant model to analyze
+  upstream results and select visualizations; see [analysis results](workflow-api.md#推理分析与智能可视化).
 - Independent node IDs, even when multiple nodes use the same instrument type.
 - Bounded, strict graph/message schemas and explicit input/output ports.
 - DAG validation, configuration validation, required input/default validation,
@@ -35,16 +38,13 @@ builder yet. The current homepage and its themes are unchanged.
   does not require a resource registration record.
 - Editable drafts with revisions and immutable published snapshots. Running
   executions retain their pinned version; active schedules cannot change binding.
-- Ten active additive InnoDB tables for definitions, bindings, runs, node attempts,
-  data links, outbox/inbox and durable executor jobs. The two previous resource
-  mappings are compatibility-only; the workflow initializer no longer creates them.
-- An unbound materials draft preserving the existing six node positions and
-  preparation -> parallel XRD/EDS/nanoindentation -> join -> MAT structure.
+- Core additive tables cover definitions, bindings, runs, node attempts, data links,
+  outbox/inbox and durable executor jobs. The initializer creates planning tables
+  separately and leaves pre-existing device records unmanaged.
+- An unbound materials draft for preparation, parallel XRD/EDS/nanoindentation, and result aggregation.
 
 Device adapters are `simulator` and `kafka_gateway`. These identify receiver
-contracts; they do not implement a hardware driver. The default draft deliberately
-has an unconfigured model version; it cannot be published until that version is
-pinned. Configure the receiving gateway separately. Initialization never enables
+contracts. Configure the receiving gateway separately. Initialization never enables
 devices, binds schedules or starts experiments.
 
 ## MySQL Initialization
@@ -151,6 +151,6 @@ the phase-1 fixes. Actual MySQL concurrency and Kafka connectivity were not run.
 
 Integrate the lightweight coordinator with schedule dispatch and HTTP results,
 isolate workflow-owned runs from legacy completion/inference hooks, then add
-workflow APIs, durable model/parser/simulator executors and the builder UI.
+workflow APIs, durable parser/simulator executors and the builder UI.
 Resource occupancy control is removed from this roadmap. Real MySQL/Kafka
 integration checks remain required before production activation.

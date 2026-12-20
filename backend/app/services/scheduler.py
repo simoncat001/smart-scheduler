@@ -138,6 +138,18 @@ class SchedulerService:
 
     def resume_schedule(self, schedule_id: str, *, now: datetime | None = None) -> Schedule:
         schedule = self._lock_schedule(schedule_id)
+        version_id = bound_version_id(self.session, schedule.id, lock=True)
+        if version_id is not None:
+            from app.workflows.definitions import RETIRED_MODEL_NODE_ERROR, contains_retired_model_node
+            from app.workflows.models import WorkflowVersion
+            from app.workflows.schemas import WorkflowGraph
+
+            version = self.session.get(WorkflowVersion, version_id)
+            if version is None:
+                raise NotFoundError("published workflow version not found")
+            if contains_retired_model_node(WorkflowGraph.model_validate_json(version.graph_json)):
+                raise ConflictError(RETIRED_MODEL_NODE_ERROR)
+
         now = now or utcnow()
         schedule.status = ScheduleStatus.ACTIVE.value
         self._pause_other_active_schedules(schedule.id)
@@ -145,7 +157,7 @@ class SchedulerService:
             pass
         elif not schedule.awaiting_feedback:
             schedule.next_run_at = now
-        if bound_version_id(self.session, schedule.id, lock=True) is not None:
+        if version_id is not None:
             from app.workflows.engine import WorkflowEngine
             from app.workflows.models import WorkflowRun
 
@@ -223,61 +235,6 @@ class SchedulerService:
         self.session.refresh(execution)
         return execution
 
-    def update_payload_and_dispatch(
-        self,
-        schedule: Schedule,
-        payload: dict[str, object],
-        *,
-        now: datetime | None = None,
-    ) -> Execution:
-        now = now or utcnow()
-        schedule = self._lock_schedule(schedule.id)
-        if bound_version_id(self.session, schedule.id, lock=True) is not None:
-            raise ConflictError("workflow candidates must be applied by the pinned workflow decision node")
-        if schedule.status != ScheduleStatus.ACTIVE.value:
-            raise ConflictError(f"schedule {schedule.id} is not active")
-        if schedule.awaiting_feedback:
-            raise ConflictError(f"schedule {schedule.id} is waiting for feedback")
-
-        normalized_payload = normalize_tizrnbv_payload(dict(payload))
-        current_payload = json.loads(schedule.payload or "{}")
-        normalized_payload.setdefault("task_id", current_payload.get("task_id", schedule.id))
-        normalized_payload.setdefault("campaign_id", current_payload.get("campaign_id"))
-        schedule.payload = json.dumps(
-            normalized_payload, separators=(",", ":"), sort_keys=True
-        )
-        self._pause_other_active_schedules(schedule.id)
-        execution = self._dispatch(schedule, now=now, scheduled_for=now)
-        self.session.flush()
-        return execution
-
-    def update_payload_and_schedule(
-        self,
-        schedule: Schedule,
-        payload: dict[str, object],
-        *,
-        run_at: datetime,
-    ) -> Schedule:
-        schedule = self._lock_schedule(schedule.id)
-        if bound_version_id(self.session, schedule.id, lock=True) is not None:
-            raise ConflictError("workflow candidates must be applied by the pinned workflow decision node")
-        if schedule.status != ScheduleStatus.ACTIVE.value:
-            raise ConflictError(f"schedule {schedule.id} is not active")
-        if schedule.awaiting_feedback:
-            raise ConflictError(f"schedule {schedule.id} is waiting for feedback")
-
-        normalized_payload = normalize_tizrnbv_payload(dict(payload))
-        current_payload = json.loads(schedule.payload or "{}")
-        normalized_payload.setdefault("task_id", current_payload.get("task_id", schedule.id))
-        normalized_payload.setdefault("campaign_id", current_payload.get("campaign_id"))
-        schedule.payload = json.dumps(
-            normalized_payload, separators=(",", ":"), sort_keys=True
-        )
-        self._pause_other_active_schedules(schedule.id)
-        schedule.next_run_at = run_at
-        self.session.flush()
-        return schedule
-
     def dispatch_due_schedules(
         self, *, now: datetime | None = None, limit: int = 100
     ) -> tuple[list[Execution], int]:
@@ -320,7 +277,6 @@ class SchedulerService:
         self, schedule: Schedule, *, now: datetime, scheduled_for: datetime, workflow_version=None
     ) -> Execution:
         from app.services.closed_loop import ClosedLoopService
-        from app.services.model_inference import ModelInferenceService
         from app.services.state_projection import StateProjectionService
 
         schedule = self._lock_schedule(schedule.id)
@@ -330,12 +286,16 @@ class SchedulerService:
         ):
             raise ConflictError("workflow dispatch requires its current published binding")
         dispatch_payload = build_dispatch_payload(json.loads(schedule.payload or "{}"))
-        if workflow_version is None:
-            round_index = self._next_round_index(schedule.id)
-        else:
+        dispatch_payload.pop("recommended_from_execution_id", None)
+        # The schedule row serializes dispatch. MySQL's repeatable-read snapshot
+        # can predate that lock, so bound workflows there still need a current read.
+        if workflow_version is not None and self.session.get_bind().dialect.name in {"mysql", "mariadb"}:
             round_index = len(list(self.session.scalars(select(Execution.id).where(
                 Execution.schedule_id == schedule.id,
             ).with_for_update()))) + 1
+        else:
+            round_index = self._next_round_index(schedule.id)
+        if workflow_version is not None:
             dispatch_payload["workflow_version_id"] = workflow_version.id
         batch_root = self._experiment_batch_root(schedule, dispatch_payload)
         if workflow_version is not None:
@@ -390,14 +350,11 @@ class SchedulerService:
             now=now,
         )
         if workflow_version is None:
+            from app.workflows.run_context import capture_run_context
+
             StateProjectionService(self.session).sync_execution(execution, campaign_id=campaign.id, now=now)
-        source_execution_id = dispatch_payload.get("recommended_from_execution_id")
-        if source_execution_id and workflow_version is None:
-            ModelInferenceService(self.session).mark_dispatched(
-                source_execution_id=str(source_execution_id),
-                dispatched_execution_id=execution.id,
-                dispatched_at=now,
-            )
+            dispatch_payload["run_context"] = capture_run_context(self.session, execution.id)
+            execution.dispatch_payload = json.dumps(dispatch_payload, separators=(",", ":"), sort_keys=True)
         return execution
 
     def _next_round_index(self, schedule_id: str) -> int:
@@ -516,11 +473,14 @@ class BackgroundSchedulerLoop:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _run_once(self) -> None:
+        with self.session_factory() as session:
+            SchedulerService(session).dispatch_due_schedules()
+
     async def run(self) -> None:
         while not self._stop_event.is_set():
             try:
-                with self.session_factory() as session:
-                    SchedulerService(session).dispatch_due_schedules()
+                await asyncio.to_thread(self._run_once)
             except Exception:
                 logger.exception("scheduler loop iteration failed")
 

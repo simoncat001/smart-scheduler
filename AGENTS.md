@@ -1,6 +1,6 @@
 # Smart Scheduler development
 
-- Backend: `backend/app/` (FastAPI/services/workflows), `backend/mat_model/`, `backend/tests/`.
+- Backend: `backend/app/` (FastAPI/services/workflows), `backend/tests/`.
 - Frontend: `ui/src/`; build with `cd ui && npm run build`.
 - Start with the files relevant to the request. Use `rg` for text/file searches and Serena symbol tools for Python definitions and references; read only the needed symbols.
 - Use Context7, when available, to verify library APIs or version-specific behavior; match the installed version in the dependency manifests or lockfile.

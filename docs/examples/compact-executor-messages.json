@@ -1,0 +1,248 @@
+{
+  "experiment": {
+    "command_topic": "scheduler-test.commands.ellipsometer-01",
+    "command": {
+      "version": 1,
+      "type": "execute",
+      "command_id": "00000000-0000-4000-8000-000000000010",
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "gateway_id": "ellipsometer-01",
+      "node_id": "experiment",
+      "operation": "experiment.execute",
+      "expires_at": "2026-10-14T00:03:00Z",
+      "params": {
+        "instrument_code": "ellipsometer",
+        "sample_id": "ELLIP-SAMPLE-01",
+        "experiment_batch_id": "ELLIP-EXAMPLE-R01"
+      }
+    },
+    "events": [
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:accepted",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "accepted",
+        "occurred_at": "2026-10-14T00:00:01Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:started",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "started",
+        "occurred_at": "2026-10-14T00:00:02Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:collecting",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "collecting",
+        "occurred_at": "2026-10-14T00:00:03Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:completed",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "completed",
+        "occurred_at": "2026-10-14T00:00:04Z",
+        "outputs": {
+          "package": {
+            "run_id": "00000000-0000-4000-8000-000000000001",
+            "sample_id": "ELLIP-SAMPLE-01",
+            "experiment_batch_id": "ELLIP-EXAMPLE-R01",
+            "instrument_code": "ellipsometer",
+            "artifact_ref": {
+              "artifact_id": "sim-ellipsometer-package"
+            },
+            "metadata": {
+              "simulated": true
+            }
+          }
+        }
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:failed",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "failed",
+        "occurred_at": "2026-10-14T00:00:05Z",
+        "error": "example failure; alternative outcome"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:needs_attention",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "needs_attention",
+        "occurred_at": "2026-10-14T00:00:05Z",
+        "error": "device state could not be confirmed; alternative outcome"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:cancelled",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "cancelled",
+        "occurred_at": "2026-10-14T00:00:05Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000010:progress",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "ellipsometer-01",
+        "node_id": "experiment",
+        "status": "progress",
+        "occurred_at": "2026-10-14T00:00:05Z",
+        "progress": 0.5,
+        "note": "processing; final data collection not finished"
+      }
+    ]
+  },
+  "parser": {
+    "command_topic": "scheduler-test.commands.ellipsometer-parser-01",
+    "command": {
+      "version": 1,
+      "type": "execute",
+      "command_id": "00000000-0000-4000-8000-000000000011",
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "gateway_id": "ellipsometer-parser-01",
+      "node_id": "parse",
+      "operation": "data.parse",
+      "expires_at": "2026-10-14T00:03:00Z",
+      "params": {
+        "parser_id": "ellipsometer",
+        "sample_id": "ELLIP-SAMPLE-01",
+        "experiment_batch_id": "ELLIP-EXAMPLE-R01",
+        "package": {
+          "run_id": "00000000-0000-4000-8000-000000000001",
+          "sample_id": "ELLIP-SAMPLE-01",
+          "experiment_batch_id": "ELLIP-EXAMPLE-R01",
+          "instrument_code": "ellipsometer",
+          "artifact_ref": {
+            "artifact_id": "sim-ellipsometer-package"
+          },
+          "metadata": {
+            "simulated": true
+          }
+        }
+      }
+    },
+    "events": [
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:accepted",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "accepted",
+        "occurred_at": "2026-10-14T00:00:01Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:started",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "started",
+        "occurred_at": "2026-10-14T00:00:02Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:collecting",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "collecting",
+        "occurred_at": "2026-10-14T00:00:03Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:completed",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "completed",
+        "occurred_at": "2026-10-14T00:00:04Z",
+        "outputs": {
+          "result": {
+            "run_id": "00000000-0000-4000-8000-000000000001",
+            "sample_id": "ELLIP-SAMPLE-01",
+            "experiment_batch_id": "ELLIP-EXAMPLE-R01",
+            "instrument_code": "ellipsometer",
+            "source_artifact_id": "sim-ellipsometer-package",
+            "parsed_data": {
+              "simulated": true,
+              "fixture_record_count": 2
+            },
+            "metadata": {
+              "simulated": true
+            }
+          }
+        }
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:failed",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "failed",
+        "occurred_at": "2026-10-14T00:00:05Z",
+        "error": "example failure; alternative outcome"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:needs_attention",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "needs_attention",
+        "occurred_at": "2026-10-14T00:00:05Z",
+        "error": "device state could not be confirmed; alternative outcome"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:cancelled",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "cancelled",
+        "occurred_at": "2026-10-14T00:00:05Z"
+      },
+      {
+        "version": 1,
+        "event_id": "00000000-0000-4000-8000-000000000011:progress",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "ellipsometer-parser-01",
+        "node_id": "parse",
+        "status": "progress",
+        "occurred_at": "2026-10-14T00:00:05Z",
+        "progress": 0.5,
+        "note": "processing; final data collection not finished"
+      }
+    ]
+  },
+  "cancel_command": {
+    "version": 1,
+    "type": "cancel",
+    "command_id": "00000000-0000-4000-8000-000000000010",
+    "run_id": "00000000-0000-4000-8000-000000000001",
+    "gateway_id": "ellipsometer-01",
+    "operation": "experiment.execute",
+    "expires_at": "2026-10-14T00:03:00Z",
+    "reason": "operator requested stop",
+    "node_id": "experiment"
+  },
+  "events_topic": "scheduler-test.events"
+}

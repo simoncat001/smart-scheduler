@@ -1,8 +1,28 @@
 # Lightweight Workflow Coordination and Kafka: Phase 2
 
+Full execute commands carry a frozen `payload.execution_context.run_context` for the current node attempt. Accepted packet results update the run before dependent commands are enqueued. Compact clients can retrieve the same snapshot using the command and run IDs. See the [run context and packet API](workflow-api.md#运行上下文和数据包交接).
+
+PostgreSQL deployments use a dedicated session advisory lock for embedded ownership and a BYTEA inbox identity for byte-exact Kafka deduplication. Legacy MySQL deployments retain their named lock and VARBINARY identity. See [backend configuration and migration](../backend/README.md).
+
+Explicit `messaging_version: 2` now routes all business commands by gateway ID,
+including compute workers, and adds a distinct collection node. See the
+[business protocol and lifecycle guide](executor-business-protocol.md).
+Historical topics/contracts below remain V1; they are not silently migrated.
+
+## Embedded Messaging (2026-10-13)
+
+Topic reconciliation and publisher/events loops can now be owned by FastAPI
+lifespan through explicit `SMART_CHEDULER_MESSAGING_ENABLED=true`. Topic creation
+requires the separate `SMART_CHEDULER_KAFKA_AUTO_CREATE_TOPICS=true` opt-in.
+See [backend configuration](../backend/README.md#内置-kafka-消息服务).
+Defaults remain off; the broker and parser/device executors stay external.
+Historical manual-worker instructions below remain supported, but do not deploy
+duplicate publisher/events processes alongside embedded mode.
+No live Kafka integration or equipment activation is implied by mocked tests.
+
 Phase 3 scheduling/isolation integration is now implemented. See
 the newer [durable executor/heartbeat instructions](workflow-executors.md) for
-phase-6 model/parser/simulator roles and implemented local cancellation tombstones.
+durable parser/simulator roles and local cancellation tombstones.
 Real gateway enforcement and real broker/MySQL checks remain prerequisites. See
 [Workflow scheduling](workflow-scheduling.md) for the new binding/runtime API,
 existing trigger/pause/resume integration and external-worker mode. Sections below
@@ -19,26 +39,27 @@ consumer workers. The homepage, themes and existing legacy dispatcher are not
 changed. This is not yet a drop-in replacement for legacy scheduling/upload APIs.
 Production activation remains off until those integration guards are implemented.
 
-- Publish device nodes using `gateway_id` and a registered `adapter_id`, with no
-  device resource registration, availability checks, reservations or capacity locks.
+- Publish device nodes using `gateway_id` and a registered `adapter_id`.
+  [Opt-in device management](workflow-scheduling.md#智能调度中心) checks capacity
+  before creating commands on managed routes. Unregistered routes remain supported.
 - The receiver controls physical equipment safety and availability.
 - Pin each run to a published version. Snapshot inputs/configuration/context in
   its attempt and command; later draft edits cannot change these snapshots.
 - Preparation completion releases XRD, EDS and nanoindentation together. All
-  three valid results are required before the join releases one model command.
+  three valid results are required before the join completes.
 - Internal joins pass matching input names to output names; conditions compare
   their configured `field` against a named input. Configure these ports explicitly.
   Invalid internal inputs/outputs produce `needs_attention`, not a fabricated result.
 - Manual nodes await `WorkflowEngine.approve(...)`. Pause blocks new downstream
   commands, not receipt of results. It does not stop already queued/running jobs.
-- Timeout records `needs_attention`; no node is automatically executed again,
-  including compute nodes. RetryPolicy is retained in definitions for future
-  explicit retry support, but device `max_attempts > 1` is rejected now.
+- Timeout records `needs_attention` and requires reconciliation. A compute
+  `data_parse` node can retry an explicit failure if `config.auto_retry` is enabled
+  and its pinned retry policy permits another attempt. Device `max_attempts > 1` is rejected.
 - A valid late completion can resolve timeout uncertainty. Failure stops new
   downstream work while already-running siblings retain their own results.
 - Terminal node results cannot be overwritten by late status/progress events.
 
-There is no resource API, automatic equipment probing, hardware driver or hidden
+There is no automatic equipment probing, hardware driver or hidden
 fallback to HTTP commands. Only `WorkflowRun`/node state is finalized in this phase;
 legacy execution feedback, campaign state and next-round scheduling are not yet
 finalized by this engine. Public audited operation APIs, domain executors and
@@ -107,7 +128,6 @@ Provision topics explicitly on your cluster:
 | Topic | Key | Receiver |
 | --- | --- | --- |
 | `scheduler.commands.<gateway_id>` | `node_run_id` | That gateway's equivalent replicas |
-| `scheduler.model.commands` | `node_run_id` | Model executor |
 | `scheduler.parse.commands` | `node_run_id` | Parser executor |
 | `scheduler.events` | `run_id` | One logical coordinator consumer group |
 | `scheduler.dlq` | Original message ID | Operator inspection only |
@@ -127,7 +147,7 @@ Do not print these values or put real secrets in committed examples.
 
 ## Worker Commands
 
-From `/Users/liye/Code/feed_back_sys/smart_scheduler/backend`, use separate processes:
+From `backend`, use separate processes:
 
 ```sh
 /opt/anaconda3/envs/dev/bin/python -m app.workflows.worker engine
@@ -185,8 +205,7 @@ delivery confirmation. Completion payloads use explicitly declared output ports:
 {"outputs": {"sample": {"sample_id": "sample-a"}}}
 ```
 
-For characterization, use `{"outputs":{"result":{...}}}`; model nodes use
-`{"outputs":{"candidate":{...}}}`. Failed events use `{"error":"reason"}`.
+For characterization, use `{"outputs":{"result":{...}}}`. Failed events use `{"error":"reason"}`.
 Acceptance/start payloads may be empty; progress may carry `progress` and `note`.
 Events do not need command expiry. Never associate a result with the latest round
 or an instrument type alone: all instance/attempt identities must match.

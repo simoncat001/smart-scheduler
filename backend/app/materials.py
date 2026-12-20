@@ -19,6 +19,7 @@ RUNTIME_PAYLOAD_KEYS = (
     "sample_id",
     "sample_plan",
     "workflow_run",
+    "run_context",
 )
 DEFAULT_COMPOSITION_TOLERANCE_AT = 2.0
 DEFAULT_INSTRUMENT_COMPONENT_SPECS = {
@@ -275,13 +276,6 @@ def format_composition_space(space: dict[str, Any]) -> str:
         f"{ELEMENT_NAME_MAP[key]} {elements[key]['min']:.1f}-{elements[key]['max']:.1f}"
         for key in QUATERNARY_KEYS
     ) + " at.%"
-
-
-def composition_deviation(
-    predicted: dict[str, float], measured: dict[str, float]
-) -> tuple[float, float]:
-    deltas = [abs(predicted[key] - measured[key]) for key in QUATERNARY_KEYS]
-    return round(max(deltas), 3), round(sum(deltas), 3)
 
 
 def _has_text(value: Any) -> bool:

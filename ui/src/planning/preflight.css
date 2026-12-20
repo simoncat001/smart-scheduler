@@ -1,0 +1,44 @@
+.workflow-builder .wf-preflight {
+  width: min(824px, calc(100vw - 28px)); max-width: none; max-height: 90dvh;
+  margin: auto; padding: clamp(16px, 3vw, 26px);
+  border: 1px solid var(--line-strong); border-radius: 14px;
+  background: linear-gradient(var(--panel-strong), var(--panel-strong)), var(--bg); color: var(--text);
+  font-size: 14px; font-variant-numeric: tabular-nums; line-height: 1.55;
+  box-shadow: 0 16px 64px #05142233; overflow-wrap: anywhere;
+}
+.wf-preflight::backdrop { background: #05162188; }
+.wf-preflight :is(header, h2, form, label, .pf-advice, .pf-caption, a) {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+}
+.wf-preflight :is(header, .pf-advice, .pf-caption) { justify-content: space-between; }
+.wf-preflight h2 { margin: 0; font-size: 19px; }
+.wf-preflight p { margin: 10px 0 0; font-size: 13px; color: var(--text-soft); }
+.wf-preflight form { margin: 16px 0; }
+.workflow-builder .wf-preflight select { width: auto; min-width: 105px; height: 36px; }
+.wf-preflight dl { margin: 0; display: flex; flex-wrap: wrap; gap: 14px 40px; padding: 15px 0; border-block: 1px solid var(--line); }
+.wf-preflight :is(dt, small, .pf-caption span) { font-size: 12px; color: var(--text-soft); }
+.wf-preflight dd { font-size: 19px; font-weight: 650; margin: 4px 0 0; }
+.wf-preflight .pf-advice { margin-top: 14px; background: var(--teal-soft); color: var(--text-soft); padding: 12px 14px; border-radius: 6px; }
+.pf-advice span { flex: 1 1 280px; }
+.wf-preflight .pf-risk { color: var(--danger); }
+.wf-preflight details, .pf-caption { margin: 18px 0 8px; }
+.wf-preflight summary { cursor: pointer; font-weight: 600; }
+.wf-preflight a { color: var(--teal); display: inline-flex; gap: 3px; }
+.wf-preflight .pf-node {
+  border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); text-align: left;
+  clip-path: none; cursor: pointer; min-width: 0; width: 100%; padding: 10px 0;
+  font: inherit; display: grid; grid-template-columns: 1fr 1.35fr 1fr auto; align-items: center; gap: 14px;
+}
+.wf-preflight .pf-node:is(:hover,:focus-visible) { background: var(--teal-soft); }
+.pf-node > span { min-width: 0; }
+.pf-node small { display: block; margin-top: 2px; }
+.pf-node svg { color: var(--teal); }
+.pf-node .pf-track { position: relative; background: var(--line-soft); height: 12px; border-radius: 3px; }
+.pf-track i { position: absolute; min-width: 2px; height: 100%; background: var(--teal); border-radius: 3px; }
+@media (max-width: 630px) {
+  .workflow-builder .wf-preflight { font-size: 13px; }
+  .wf-preflight .pf-node { grid-template-columns: 1fr 1fr auto; gap: 8px; }
+  .pf-node .pf-track { grid-area: 2 / 1 / 3 / 4; height: 6px; }
+  .wf-preflight dl { gap: 8px 20px; }
+  .wf-preflight dd { font-size: 16px; }
+}

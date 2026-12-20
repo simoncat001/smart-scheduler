@@ -13,17 +13,17 @@ class ExecutionContext:
     node_run_id: str
     attempt: int
     command_id: str
-    model_id: str | None
-    model_version: str | None
     _inputs_json: str
     _execution_json: str
+    _runtime_params_json: str = "{}"
 
     @classmethod
     def from_command(cls, command):
         spec = command_spec(command)
         return cls(command.run_id, command.workflow_version_id, command.node_run_id, command.attempt,
-                   command.command_id, spec.config.get("model_id"), spec.config.get("model_version"),
-                   canonical_json(command.payload["inputs"]), canonical_json(command.payload["execution_context"]))
+                   command.command_id,
+                   canonical_json(command.payload["inputs"]), canonical_json(command.payload["execution_context"]),
+                   canonical_json(spec.runtime_params))
 
     @property
     def inputs(self):
@@ -32,6 +32,10 @@ class ExecutionContext:
     @property
     def execution_payload(self):
         return json.loads(self._execution_json)
+
+    @property
+    def runtime_params(self):
+        return json.loads(self._runtime_params_json)
 
 
 class AdapterRegistry:
@@ -47,6 +51,29 @@ class AdapterRegistry:
                 raise ConflictError("simulator is disabled or binding is not simulated")
             code = spec.config["instrument_code"]
             payload = context.execution_payload
+            if spec.type == "data_collect":
+                import hashlib
+
+                if len(context.inputs) != 1:
+                    raise ConflictError("collector requires one declared experiment input")
+                source = next(iter(context.inputs.values()))
+                if not isinstance(source, dict):
+                    raise ConflictError("collector input must be an experiment result")
+                for name, identity in (("run_id", context.execution_id), ("sample_id", payload.get("sample_id")),
+                                       ("experiment_batch_id", payload.get("experiment_batch_id"))):
+                    if source.get(name) not in (None, identity):
+                        raise ConflictError("collector source belongs to another experiment")
+                observation = {key: value for key, value in source.items() if key not in {
+                    "simulated", "instrument_code", "run_id", "sample_id", "experiment_batch_id"}}
+                package = {"run_id": context.execution_id, "sample_id": payload.get("sample_id"),
+                    "experiment_batch_id": payload.get("experiment_batch_id"), "instrument_code": code,
+                    "metadata": {"simulated": True, "source_kind": spec.config["source_kind"], "source_id": spec.config["source_id"]},
+                    "standard_data_ref": {"source_system": "simulator", "artifact_id": context.command_id,
+                                          "sha256": hashlib.sha256(canonical_json(observation).encode()).hexdigest()},
+                    "scheduler_observation": observation}
+                if spec.config.get("component_id") is not None:
+                    package["component_id"] = spec.config["component_id"]
+                return self._single_output(spec, package)
             values = {"simulated": True, "instrument_code": code}
             if code == "magnetron_sputtering":
                 values["sample_id"] = payload.get("sample_id") or f"sim-{context.execution_id}"
@@ -57,14 +84,9 @@ class AdapterRegistry:
             elif code == "nanoindentation":
                 values["hardness_gpa"] = 13.0
             return self._single_output(spec, values)
-        if command.adapter_id == "mat_model" and spec.type == "model_inference":
-            from app.services.recommendations import RecommendationService
-
-            proposal = RecommendationService(None, self.settings).recommend_for_workflow(context)
-            return self._single_output(spec, proposal)
         if command.adapter_id == "manage_db" and spec.type == "data_parse":
             from app.schemas import DataPackageCreate
-            from app.services.closed_loop import prepare_data_package
+            from app.services.data_packages import prepare_data_package
 
             if len(context.inputs) != 1:
                 raise ConflictError("parser requires one declared package-reference input")

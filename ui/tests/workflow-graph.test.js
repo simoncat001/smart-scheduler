@@ -9,6 +9,26 @@ const graph = () => ({ schema_version: 1, nodes: [
 ], edges: [{ source: "xrd-a", target: "xrd-b", source_port: "result", target_port: "sample" }],
 positions: { "xrd-a": { x: 104, y: 320 }, "xrd-b": { x: 576, y: 180 } }, decision_node_id: null });
 
+test("business protocol survives normalization and copying, invalid versions are reported", () => {
+  assert.equal(helpers.normalizeWorkflowGraph(graph()).messaging_version, 1);
+  const input = { ...graph(), messaging_version: 2 };
+  assert.equal(helpers.normalizeWorkflowGraph(input).messaging_version, 2);
+  assert.equal(helpers.duplicateWorkflowNode(input, "xrd-a").messaging_version, 2);
+  for (const version of [0, 3, "2", true, null]) {
+    assert.ok(helpers.validateEditorGraph({ ...input, messaging_version: version }).some(e => e.code === "messaging_version"));
+  }
+});
+
+test("collector has declared package ports and configured source without resource binding", () => {
+  const node = helpers.createWorkflowNode({ type: "data_collect", type_version: 1, executor_kind: "device", adapter_ids: ["simulator", "kafka_gateway"] }, []);
+  assert.equal(node.executor.gateway_id, "collector-01");
+  assert.equal(node.executor.adapter_id, "kafka_gateway");
+  assert.equal(node.config.source_kind, "artifact");
+  assert.ok(node.inputs.experiment.schema);
+  assert.ok(node.outputs.package.schema);
+  assert.ok(helpers.validateEditorGraph({ nodes: [node] }).some(e => e.code === "collection_protocol"));
+});
+
 test("normalization preserves instance IDs, port schemas and default positions without mutating input", () => {
   const input = graph();
   const normalized = helpers.normalizeWorkflowGraph(input);
@@ -30,13 +50,15 @@ test("dangling endpoints and unknown typed ports are rejected", () => {
   assert.ok(helpers.validateEditorGraph(input).some(e => e.code === "unknown_node"));
 });
 
-test("deleting a linked decision node removes edges, positions and designation", () => {
-  const input = graph(); input.decision_node_id = "xrd-b";
+test("deleting a retired node leaves a valid graph and removes its links and designation", () => {
+  const input = graph(); input.nodes[1].type = "model_inference"; input.decision_node_id = "xrd-b";
+  assert.ok(helpers.validateEditorGraph(input).some(error => error.code === "retired_node"));
   const result = helpers.deleteWorkflowNode(input, "xrd-b");
   assert.deepEqual(result.nodes.map(n => n.id), ["xrd-a"]);
   assert.deepEqual(result.edges, []);
   assert.deepEqual(result.positions, { "xrd-a": { x: 104, y: 320 } });
-  assert.equal(result.decision_node_id, null);
+  assert.equal(result.decision_node_id, undefined);
+  assert.deepEqual(helpers.validateEditorGraph(result), []);
   assert.equal(input.nodes.length, 2);
 });
 
@@ -77,4 +99,36 @@ test("new device instances use gateway/adapter binding without resource registra
 test("malformed port definitions report errors instead of crashing local validation", () => {
   const input = graph(); input.nodes[1].inputs.sample = 7;
   assert.ok(helpers.validateEditorGraph(input).some(error => error.code === "port"));
+});
+
+test("assistant preview highlights changed nodes and rewired edges while leaving the draft intact", () => {
+  const base = { nodes: ["xrd", "approve"].map(id => ({ id, type: "manual_approval", label: id })),
+    edges: [{ source: "xrd", target: "approve" }] };
+  const next = { nodes: [{ ...base.nodes[0], label: "XRD" }, { id: "eds", type: "manual_approval", label: "EDS" }],
+    edges: [{ source: "xrd", target: "eds" }] };
+  const preview = helpers.previewFlowGraph(base, next);
+  assert.deepEqual(preview.nodes.map(n => [n.id, n.data.change]), [["xrd", "修改"], ["eds", "新增"], ["approve", "移除"]]);
+  assert.deepEqual(preview.edges.map(e => e.data.change), ["新增", "移除"]);
+  assert.equal(base.nodes[0].label, "xrd");
+  assert.deepEqual(preview.nodes[0].data.edits, [{field:"节点名称", before:"xrd", after:"XRD"}]);
+});
+
+test("removed data connections keep their original handles in the preview", () => {
+  const base = graph();
+  const after = structuredClone(base);
+  after.edges = [];
+  delete after.nodes[1].inputs.sample;
+  const preview = helpers.previewFlowGraph(base, after);
+  assert.ok(preview.nodes[1].data.previewInputs.sample);
+  assert.equal(preview.nodes[1].data.definition.inputs.sample, undefined);
+  assert.equal(preview.edges[0].targetHandle, "input:sample");
+});
+
+
+test("preview exposes only the modified nested parameter and distinguishes missing values", () => {
+  const base = graph();
+  const next = structuredClone(base);
+  next.nodes[0].runtime_params = {power: 0};
+  const preview = helpers.previewFlowGraph(base, next);
+  assert.deepEqual(preview.nodes[0].data.edits, [{field:"运行参数.power", before:"未设置", after:"0"}]);
 });

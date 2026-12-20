@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import select
 
 from app.database import Database
-from app.models import DataPackage, Execution, FeedbackEvent
+from app.models import DataPackage, FeedbackEvent
 from app.config import KafkaSettings, Settings
 from app.main import create_app
 from app.schemas import DataPackageCreate, InstrumentUploadCreate
@@ -18,7 +18,7 @@ from app.services.closed_loop import ClosedLoopService
 from app.services.exceptions import ConflictError
 from app.workflows.api import build_workflow_router
 from app.workflows.engine import WorkflowEngine
-from app.workflows.models import MessageInbox, NodeAttempt, NodeDataPackageLink, WorkflowDefinition
+from app.workflows.models import MessageInbox, NodeDataPackageLink, WorkflowDefinition
 from app.workflows.schemas import WorkflowGraph
 from workflow_fixtures import NOW, command_for, event_for, make_execution, material_graph, node_run, outboxes
 
@@ -46,6 +46,13 @@ def client(database):
     app.include_router(build_workflow_router(sessions))
     with TestClient(app) as client:
         yield client
+
+
+@pytest.fixture()
+def cancel_requested_at(monkeypatch):
+    requested_at = NOW + timedelta(seconds=1)
+    monkeypatch.setattr("app.workflows.api.utcnow", lambda: requested_at)
+    return requested_at
 
 
 def graph_json():
@@ -81,11 +88,15 @@ def test_types_and_template_do_not_require_resource_registration(client):
     assert types.status_code == 200
     entries = types.json()
     assert {entry["type"] for entry in entries} == {
-        "instrument_task", "data_upload", "data_parse", "model_inference", "join", "condition", "manual_approval"}
+        "instrument_task", "data_collect", "data_upload", "data_parse", "inference_analysis", "join", "condition", "manual_approval"}
     assert all("config_schema" in entry for entry in entries)
     template = client.get("/api/v1/workflow-templates/materials")
     assert template.status_code == 200
-    assert len(template.json()["graph"]["nodes"]) == 6
+    assert len(template.json()["graph"]["nodes"]) == 5
+    business = client.get("/api/v1/workflow-templates/experiment-data")
+    assert business.status_code == 200
+    assert business.json()["graph"]["messaging_version"] == 2
+    assert [node["type"] for node in business.json()["graph"]["nodes"]] == ["instrument_task", "data_collect", "data_parse"]
 
 
 def test_runtime_read_includes_pinned_graph_not_later_draft(client, session):
@@ -125,7 +136,7 @@ def test_draft_crud_revision_publish_and_immutable_version(client):
     client.put(path, json={"revision": 2, "graph": graph_json()})
     assert client.get(path + "/versions").json()[0]["graph"] == edited
     assert client.get(path + f"/versions/{version['id']}").json()["graph"] == edited
-    assert client.delete(path, params={"revision": 3}).status_code == 409
+    assert client.delete(path, params={"revision": 3}).status_code == 204
 
 
 def test_delete_unpublished_draft_requires_current_revision(client):
@@ -237,7 +248,7 @@ def test_node_aware_instrument_upload_reuses_parser_without_legacy_finish(sessio
     assert not result.round_completed
     assert execution.status == "awaiting_feedback"
     assert not list(session.scalars(select(FeedbackEvent)))
-    assert node_run(session, execution.id, "model_inference").attempt == 0
+    assert node_run(session, execution.id, "parse").attempt == 0
 
 
 def test_node_aware_data_package_retry_returns_same_package_and_link(session):
@@ -327,10 +338,10 @@ def test_compute_retry_is_explicit_bounded_and_stale_results_cannot_win(client, 
     execution, version = make_execution(session, WorkflowGraph.model_validate(data))
     engine = WorkflowEngine(session)
     engine.start(execution, version, NOW)
-    stale = event_for(session, execution.id, "model_inference", {"candidate": {"old": True}})
+    stale = event_for(session, execution.id, "parse", {"result": {"old": True}})
     engine.expire(NOW + timedelta(days=1))
     session.commit()
-    node = node_run(session, execution.id, "model_inference")
+    node = node_run(session, execution.id, "parse")
     response = client.post(f"/api/v1/workflow-nodes/{node.id}/operations", json={
         "action": "retry", "request_id": "compute-retry", "actor": "operator", "reason": "checked", "attempt": 1})
     assert response.status_code == 200
@@ -422,7 +433,7 @@ def test_common_result_handler_refuses_data_package_linked_to_other_node(session
         service.ingest(attempt, "wrong-owner", {"xrd_phase": "bcc"}, first.data_package.id, NOW)
 
 
-def test_cancellation_survives_late_start_and_timeout_keeps_uncertainty(client, session):
+def test_cancellation_survives_late_start_and_timeout_keeps_uncertainty(client, session, cancel_requested_at):
     execution, _ = waiting_uploads(session)
     node = node_run(session, execution.id, "xrd")
     response = client.post(f"/api/v1/workflow-nodes/{node.id}/operations", json={
@@ -430,9 +441,10 @@ def test_cancellation_survives_late_start_and_timeout_keeps_uncertainty(client, 
     assert response.status_code == 200
     session.expire_all()
     engine = WorkflowEngine(session)
-    assert engine.apply_event(event_for(session, execution.id, "xrd", kind="node.started"), NOW).value == "ignored_stale"
+    started = event_for(session, execution.id, "xrd", kind="node.started")
+    assert engine.apply_event(started, cancel_requested_at + timedelta(seconds=1)).value == "ignored_stale"
     assert node.status == "cancel_requested"
-    engine.expire(NOW + timedelta(days=10))
+    engine.expire(cancel_requested_at + timedelta(days=1))
     assert node.status == "needs_attention"
     assert execution.status == "awaiting_feedback"
     assert node.attempt == 1
@@ -492,18 +504,23 @@ def test_cancel_can_settle_active_sibling_of_failed_run(client, session):
     assert execution.status == "awaiting_feedback"
 
 
-def test_unvalidated_package_is_linked_but_does_not_complete_node(session):
+@pytest.mark.parametrize("observation", [{}, {"xrd_phase": "bcc"}])
+def test_unvalidated_package_is_linked_but_does_not_complete_node(session, observation):
     execution, _ = waiting_uploads(session)
     node = node_run(session, execution.id, "xrd")
     result = ClosedLoopService(session).ingest_data_package(DataPackageCreate(
         run_id=execution.id, instrument_code="xrd", component_id="xrd-test", node_run_id=node.id, attempt=1,
-        request_id="raw-upload", validation_status="uploaded", scheduler_observation={"xrd_phase": "bcc"}), now=NOW)
+        request_id="raw-upload", validation_status="uploaded", scheduler_observation=observation,
+        result_data={"label": "unverified"}, raw_files={"pattern": "artifact"}), now=NOW)
     assert node.status == "queued"
     assert not result.round_completed
+    assert json.loads(result.data_package.scheduler_observation_json) == observation
+    assert json.loads(result.data_package.result_data_json) == (observation or {"label": "unverified"})
+    assert json.loads(result.data_package.raw_files_json) == {}
     assert len(list(session.scalars(select(NodeDataPackageLink)))) == 1
     service = result_service(session)
     with pytest.raises(ConflictError, match="data package"):
-        service.ingest(service.resolve(execution.id, "xrd", "xrd-test", node.id, 1), "unchecked", {"xrd_phase": "bcc"}, result.data_package.id, NOW)
+        service.ingest(service.resolve(execution.id, "xrd", "xrd-test", node.id, 1), "unchecked", observation, result.data_package.id, NOW)
 
 
 def test_manage_db_parser_runs_outside_sql_transaction_and_saved_package_is_node_owned(session, monkeypatch):
@@ -523,8 +540,8 @@ def test_manage_db_parser_runs_outside_sql_transaction_and_saved_package_is_node
         assert kwargs["experiment_batch_id"] == context["experiment_batch_id"]
         calls.append("parse")
         return ParsedManageDbDataset("xrd", {"xrd_phase": "bcc"}, [], [])
-    monkeypatch.setattr("app.services.closed_loop.ManageDbClient.fetch_development_data", fetch)
-    monkeypatch.setattr("app.services.closed_loop.ManageDbRawParser.parse_record", parse)
+    monkeypatch.setattr("app.services.data_packages.ManageDbClient.fetch_development_data", fetch)
+    monkeypatch.setattr("app.services.data_packages.ManageDbRawParser.parse_record", parse)
     payload = DataPackageCreate(run_id=execution.id, instrument_code="xrd", component_id="xrd-test",
         node_run_id=node.id, attempt=1, request_id="parse-remote", manage_db_record_id="remote-1", validation_status="validated")
     prepared = service.prepare_workflow_data_package(payload)
@@ -534,7 +551,7 @@ def test_manage_db_parser_runs_outside_sql_transaction_and_saved_package_is_node
     assert json.loads(result.data_package.scheduler_observation_json)["xrd_phase"] == "bcc"
 
 
-def test_http_and_kafka_results_share_validation_and_enqueue_model_only_once(session):
+def test_http_and_kafka_results_share_validation_and_enqueue_parser_only_once(session):
     from app.workflows.messaging import MessagingService
 
     execution, _ = waiting_uploads(session)
@@ -545,9 +562,9 @@ def test_http_and_kafka_results_share_validation_and_enqueue_model_only_once(ses
         assert service.ingest(attempt, f"http-{code}", observation, None, NOW).value == "applied"
         late = event_for(session, execution.id, code, {"result": observation})
         assert MessagingService(session).ingest(late.model_dump_json().encode(), "events", NOW).value == "ignored_stale"
-    model = node_run(session, execution.id, "model_inference")
-    assert model.attempt == 1
-    assert len([row for row in outboxes(session) if json.loads(row.envelope_json)["node_id"] == "model_inference"]) == 1
+    parser = node_run(session, execution.id, "parse")
+    assert parser.attempt == 1
+    assert len([row for row in outboxes(session) if json.loads(row.envelope_json)["node_id"] == "parse"]) == 1
     assert execution.status == "awaiting_feedback"
 
 
@@ -629,7 +646,7 @@ def test_preflight_result_cannot_move_to_serial_successor_during_parsing(session
     assert not list(session.scalars(select(NodeDataPackageLink)))
 
 
-def test_cancel_only_run_expires_to_attention(client, session):
+def test_cancel_only_run_expires_to_attention(client, session, cancel_requested_at):
     data = graph_json()["nodes"][1]
     data["inputs"] = {}
     graph = WorkflowGraph.model_validate({"nodes": [data], "edges": []})
@@ -640,7 +657,11 @@ def test_cancel_only_run_expires_to_attention(client, session):
     assert client.post(f"/api/v1/workflow-nodes/{node.id}/operations", json={
         "action": "cancel", "request_id": "cancel-only", "actor": "operator", "reason": "stop", "attempt": 1}).status_code == 200
     session.expire_all()
-    assert WorkflowEngine(session).expire(NOW + timedelta(days=10)) == 1
+    deadline = cancel_requested_at + timedelta(seconds=graph.nodes[0].timeouts.acceptance_seconds)
+    engine = WorkflowEngine(session)
+    assert engine.expire(deadline - timedelta(seconds=1)) == 0
+    assert node.status == "cancel_requested"
+    assert engine.expire(deadline) == 1
     assert node.status == "needs_attention"
     assert execution.status == "awaiting_feedback"
 
@@ -658,7 +679,6 @@ def test_node_only_data_package_correlation_is_valid_and_instance_owned(session)
 def test_cancel_before_late_execute_requires_durable_gateway_tombstone(session, database):
     from app.workflows.api import OperationRequest
     from app.workflows.messaging import OutboxPublisher
-    from app.workflows.models import MessageOutbox
     from app.workflows.operations import OperationService
     from app.workflows.schemas import MessageEnvelope
 

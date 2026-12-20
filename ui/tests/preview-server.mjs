@@ -1,12 +1,19 @@
 import { createServer } from "vite";
 import { randomUUID } from "node:crypto";
-import { BrowserFixture } from "./fixtures/workflow-browser.js";
+import { BrowserFixture, ellipsometerGraph } from "./fixtures/workflow-browser.js";
 
 // This explicit test preview intercepts every API request; it never forwards to production.
 const fixture = new BrowserFixture();
 fixture.mode = "workflow";
-fixture.schedule.name = "[隔离预览] TiZrNbV";
-fixture.drafts.push({ id: randomUUID(), name: "[隔离预览] 材料并行流程", revision: 1, graph: fixture.graph });
+const ellipsometer = process.env.WORKFLOW_PREVIEW_FLOW === "ellipsometer";
+if (ellipsometer) {
+  fixture.graph = ellipsometerGraph();
+  fixture.payload = { experiment_round_index: 1, experiment_batch_id: "ELLIP-PREVIEW-R01", sample_id: "ELLIP-PREVIEW", single_run: true, test_flow: "ellipsometer" };
+  fixture.schedule.payload = fixture.payload;
+  fixture.states = { experiment: { status: "waiting_dependencies", attempt: 0 }, parse: { status: "waiting_dependencies", attempt: 0 } };
+}
+fixture.schedule.name = ellipsometer ? "[隔离预览] 椭偏仪单次测试" : "[隔离预览] TiZrNbV";
+fixture.drafts.push({ id: randomUUID(), name: fixture.schedule.name, revision: 1, graph: fixture.graph });
 
 const server = await createServer({
   cacheDir: "node_modules/.vite-workflow-preview",

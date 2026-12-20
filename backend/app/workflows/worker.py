@@ -4,7 +4,6 @@ import argparse
 import sys
 import time
 import os
-import json
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -34,13 +33,14 @@ def engine_cycle(database, topic_prefix, *, scheduler_mode="inline", scheduler_e
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Explicit MySQL/Kafka workflow workers; no device resource management")
-    parser.add_argument("role", choices=["engine", "publisher", "events", "model", "parser", "simulator"])
+    parser = argparse.ArgumentParser(description="Explicit database/Kafka workflow workers; no device resource management")
+    parser.add_argument("role", choices=["engine", "publisher", "events", "parser", "simulator"])
     parser.add_argument("--once", action="store_true", help="Perform one bounded worker cycle and exit")
     parser.add_argument("--executor-id", default=os.getenv("SMART_CHEDULER_WORKER_EXECUTOR_ID"), help="Exact gateway ID for domain workers")
     parser.add_argument("--enable-simulator", action="store_true", help="Explicitly enable simulated device jobs, never real adapters")
+    parser.add_argument("--messaging-version", type=int, choices=[1, 2], default=1,
+                        help="Pinned command protocol: 1 legacy routes, 2 executor-specific business routes")
     parser.add_argument("--job-lease-seconds", type=int, default=120)
-    parser.add_argument("--describe-model", action="store_true", help="Print read-only pinned MAT model identity without starting workers")
     args = parser.parse_args(argv)
     from app.config import get_settings
     from app.database import Database
@@ -64,20 +64,12 @@ def main(argv=None) -> int:
             return EventConsumer(database.session_factory, consumer, settings.kafka.topic_prefix)
         from app.workflows.executors import CommandConsumer
 
-        consumer = create_command_consumer(settings.kafka, args.role, args.executor_id)
+        consumer = create_command_consumer(settings.kafka, args.role, args.executor_id, messaging_version=args.messaging_version)
         return CommandConsumer(database.session_factory, consumer, role=args.role, executor_id=args.executor_id,
-            simulator_enabled=args.enable_simulator, topic_prefix=settings.kafka.topic_prefix)
+            simulator_enabled=args.enable_simulator, topic_prefix=settings.kafka.topic_prefix, messaging_version=args.messaging_version)
     try:
         settings = get_settings()
-        if args.describe_model:
-            if args.role != "model":
-                print("Model description requires the model role.", file=sys.stderr)
-                return 1
-            from app.services.mat_model_service import MatModelService
-
-            print(json.dumps({"model_id": "mat-materials", "model_version": MatModelService(settings).workflow_model_version()}))
-            return 0
-        if args.role in {"model", "parser", "simulator"}:
+        if args.role in {"parser", "simulator"}:
             if not args.executor_id:
                 print("Domain worker requires --executor-id matching its gateway binding.", file=sys.stderr)
                 return 1
@@ -91,14 +83,14 @@ def main(argv=None) -> int:
             if not 5 <= args.job_lease_seconds <= 3600:
                 raise ValueError("invalid domain job lease")
         database = Database(settings.database_url)
-        if database.engine.dialect.name != "mysql":
-            print("Workflow workers require MySQL. No SQLite runtime fallback.", file=sys.stderr)
+        if database.engine.dialect.name not in {"postgresql", "mysql"}:
+            print("Workflow workers require PostgreSQL or MySQL. No SQLite runtime fallback.", file=sys.stderr)
             return 1
         require_message_id_schema(database.engine)
         if args.role == "publisher":
             transport = KafkaTransport(settings.kafka)
             sender = OutboxPublisher(database.session_factory, transport, settings.kafka.outbox_lease_seconds)
-        elif args.role in {"events", "model", "parser", "simulator"}:
+        elif args.role in {"events", "parser", "simulator"}:
             receiver = receiver_for_role()
             if args.role != "events":
                 from app.workflows.adapters import AdapterRegistry
@@ -125,7 +117,7 @@ def main(argv=None) -> int:
                 print("Worker cycle failed; committed state retained and unhandled message not acknowledged.", file=sys.stderr)
                 if args.once:
                     return 1
-                if args.role in {"events", "model", "parser", "simulator"}:
+                if args.role in {"events", "parser", "simulator"}:
                     # Rejoin from committed offsets after outages/rebalances; inbox dedup covers redelivery.
                     consumer.close()
                     consumer = None
@@ -136,12 +128,12 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         return 0
     except Exception:
-        print("Workflow worker failed; check MySQL, Kafka and worker configuration.", file=sys.stderr)
+        print("Workflow worker failed; check database, Kafka and worker configuration.", file=sys.stderr)
         return 1
     finally:
         if runner is not None:
             runner.stop()
-        if database is not None and database.engine.dialect.name == "mysql":
+        if database is not None and database.engine.dialect.name in {"postgresql", "mysql"}:
             try:
                 heartbeat(online=False)
             except Exception:

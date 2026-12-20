@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from io import BytesIO, StringIO
-import json
 from pathlib import Path
 import re
 from typing import Any
@@ -28,7 +27,6 @@ INSTRUMENT_NAME_HINTS = {
     "nanoindentation": ("nano", "纳米压痕", "硬度"),
 }
 DOWNLOAD_REF_PATTERN = re.compile(r"/api/download/[^\s\"']+")
-GRID_SAMPLE_PATTERN = re.compile(r"R(?P<row>\d{1,2})C(?P<col>\d{1,2})", re.IGNORECASE)
 PHASE_TEXT_PATTERN = re.compile(r"[A-Za-z\u4e00-\u9fff0-9+\-_/]+")
 
 

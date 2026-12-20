@@ -10,7 +10,7 @@ from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateTable
 
 from app.database import Database
-from app.workflows.models import MessageInbox, MessageOutbox, NodeRun
+from app.workflows.models import MessageInbox
 from app.workflows.schemas import EventDisposition
 from workflow_fixtures import NOW, event_for, make_execution, node_run, outboxes
 

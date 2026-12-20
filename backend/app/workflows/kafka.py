@@ -38,15 +38,17 @@ def create_event_consumer(settings: KafkaSettings):
     return consumer
 
 
-def create_command_consumer(settings: KafkaSettings, role: str, executor_id: str):
+def create_command_consumer(settings: KafkaSettings, role: str, executor_id: str, *, messaging_version=1):
     import hashlib
     from confluent_kafka import Consumer
+    from app.workflows.protocol import messaging_version as validate_version
 
-    if role not in {"model", "parser", "simulator"}:
+    if role not in {"parser", "simulator"}:
         raise ValueError("invalid executor consumer role")
     config = consumer_config(settings)
     config["group.id"] = f"{settings.group_id[:64]}.{role}.{hashlib.sha256(executor_id.encode()).hexdigest()[:24]}"
-    topic = f"{settings.topic_prefix}.commands.{executor_id}" if role == "simulator" else f"{settings.topic_prefix}.{'parse' if role == 'parser' else 'model'}.commands"
+    version = validate_version(messaging_version)
+    topic = f"{settings.topic_prefix}.parse.commands" if role == "parser" and version == 1 else f"{settings.topic_prefix}.commands.{executor_id}"
     consumer = Consumer(config)
     consumer.subscribe([topic])
     return consumer

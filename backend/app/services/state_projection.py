@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 import json
+import logging
 from uuid import uuid4
 
 from sqlalchemy import func, select
@@ -16,7 +17,7 @@ from app.models import (
     ExecutionInstrumentState,
     utcnow,
 )
-from app.workflows.ownership import is_workflow_execution
+from app.workflows.ownership import is_workflow_execution, legacy_execution_clause
 
 
 def _load_json(value: str | None) -> dict:
@@ -111,7 +112,7 @@ class StateProjectionService:
         return {row.execution_id: row for row in rows}
 
     def instrument_states_for_execution_ids(
-        self, execution_ids: list[str]
+        self, execution_ids: list[str], *, workflow_instruments: dict[str, frozenset[str]] | None = None
     ) -> dict[str, list[ExecutionInstrumentState]]:
         grouped: dict[str, list[ExecutionInstrumentState]] = {item: [] for item in execution_ids}
         if not execution_ids:
@@ -126,13 +127,17 @@ class StateProjectionService:
                 )
             )
         )
-        for row in rows:
-            if is_workflow_execution(self.session, row.execution_id):
-                from app.workflows.projection import workflow_projection
+        if not rows:
+            return grouped
+        if workflow_instruments is None:
+            from app.workflows.projection import workflow_runtime_batch
 
-                if row.instrument_code not in workflow_projection(self.session, row.execution_id)[3]:
-                    continue
-            grouped.setdefault(row.execution_id, []).append(row)
+            _, workflow_instruments = workflow_runtime_batch(self.session, execution_ids)
+        for row in rows:
+            allowed = workflow_instruments.get(row.execution_id)
+            if allowed is not None and row.instrument_code not in allowed:
+                continue
+            grouped[row.execution_id].append(row)
         return grouped
 
     def sync_execution(
@@ -142,6 +147,7 @@ class StateProjectionService:
         campaign_id: str | None = None,
         now: datetime | None = None,
         workflow_authoritative: bool = False,
+        record_context: bool = False,
     ) -> None:
         now = now or utcnow()
         dispatch_payload = _load_json(execution.dispatch_payload)
@@ -174,6 +180,10 @@ class StateProjectionService:
             now=now,
         )
         self.session.flush()
+        if record_context:
+            from app.workflows.run_context import capture_run_context
+
+            capture_run_context(self.session, execution.id)
 
     def _sync_workflow_execution(self, execution, dispatch_payload, campaign_id, now):
         from app.workflows.models import NodeAttempt
@@ -204,7 +214,7 @@ class StateProjectionService:
             row.component_id = component.get("component_id")
             row.status = ("parsed" if node.status == "completed" else
                           "failed" if node.status in {"failed", "cancelled", "needs_attention"} else
-                          "triggered" if spec.type == "instrument_task" and node.status in {"accepted", "running"} else "pending")
+                          "triggered" if spec.type == "instrument_task" and node.status in {"accepted", "running", "collecting"} else "pending")
             row.triggered_at = (attempt.started_at or attempt.accepted_at) if attempt else None
             row.parsed_at = (attempt.completed_at or now) if attempt and node.status == "completed" else None
             row.uploaded_at = row.parsed_at
@@ -216,25 +226,23 @@ class StateProjectionService:
     def backfill_from_history(self) -> int:
         executions = list(
             self.session.scalars(
-                select(Execution).order_by(Execution.dispatched_at.asc())
+                select(Execution).where(legacy_execution_clause()).order_by(Execution.dispatched_at.asc())
             )
         )
+        if not executions:
+            return 0
         campaign_links = {
             row.schedule_id: row.campaign_id
             for row in self.session.scalars(select(CampaignScheduleLink))
         }
-        count = 0
         for execution in executions:
-            if is_workflow_execution(self.session, execution.id):
-                continue
             self.sync_execution(
                 execution,
                 campaign_id=campaign_links.get(execution.schedule_id),
                 now=execution.updated_at or execution.dispatched_at or utcnow(),
             )
-            count += 1
         self.session.flush()
-        return count
+        return len(executions)
 
     def _upsert_feedback_snapshot(
         self,
@@ -394,23 +402,13 @@ class StateProjectionService:
         row = self.session.scalar(
             select(CampaignRound).where(CampaignRound.execution_id == execution.id)
         )
-        if row is None:
-            row = CampaignRound(
-                id=str(uuid4()),
-                campaign_id=resolved_campaign_id,
-                schedule_id=execution.schedule_id,
-                execution_id=execution.id,
-                created_at=now,
-            )
-            self.session.add(row)
-
         raw_round_index = dispatch_payload.get("experiment_round_index")
         try:
             round_index = int(raw_round_index)
         except (TypeError, ValueError):
             round_index = 0
         if round_index <= 0:
-            if (row.round_index or 0) > 0:
+            if row is not None and (row.round_index or 0) > 0:
                 round_index = row.round_index
             else:
                 current_max = self.session.scalar(
@@ -420,6 +418,24 @@ class StateProjectionService:
                     )
                 )
                 round_index = int(current_max or 0) + 1
+
+        owner = self.session.scalar(select(CampaignRound).where(
+            CampaignRound.campaign_id == resolved_campaign_id,
+            CampaignRound.round_index == round_index,
+        ))
+        if owner is not None and owner.execution_id != execution.id:
+            # Legacy duplicate rounds must not overwrite the original execution's projection.
+            logging.getLogger(__name__).warning(
+                "Skipping conflicting campaign round projection: campaign=%s round=%s execution=%s owner=%s",
+                resolved_campaign_id, round_index, execution.id, owner.execution_id,
+            )
+            return
+        if row is None:
+            row = CampaignRound(
+                id=str(uuid4()), campaign_id=resolved_campaign_id,
+                schedule_id=execution.schedule_id, execution_id=execution.id, created_at=now,
+            )
+            self.session.add(row)
 
         row.campaign_id = resolved_campaign_id
         row.schedule_id = execution.schedule_id

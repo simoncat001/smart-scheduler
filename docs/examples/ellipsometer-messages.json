@@ -1,0 +1,521 @@
+[
+  {
+    "command_topic": "scheduler-test.commands.ellipsometer-01",
+    "events_topic": "scheduler-test.events",
+    "command": {
+      "schema_version": 1,
+      "message_id": "00000000-0000-4000-8000-000000000005",
+      "message_type": "command.execute",
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+      "node_id": "experiment",
+      "node_run_id": "00000000-0000-4000-8000-000000000003",
+      "attempt": 1,
+      "command_id": "00000000-0000-4000-8000-000000000005",
+      "gateway_id": "ellipsometer-01",
+      "adapter_id": "kafka_gateway",
+      "occurred_at": "2026-10-13T00:00:00Z",
+      "expires_at": "2026-10-13T00:03:00Z",
+      "fencing_generation": null,
+      "payload": {
+        "messaging_version": 2,
+        "operation": "experiment.execute",
+        "completion_policy": "collection",
+        "node_type": "instrument_task",
+        "type_version": 1,
+        "executor_kind": "device",
+        "config": {
+          "instrument_code": "ellipsometer"
+        },
+        "input_ports": {},
+        "output_ports": {
+          "package": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "run_id",
+                "sample_id",
+                "experiment_batch_id",
+                "instrument_code",
+                "artifact_ref"
+              ],
+              "properties": {
+                "run_id": {
+                  "type": "string",
+                  "minLength": 36,
+                  "maxLength": 36
+                },
+                "sample_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "experiment_batch_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "instrument_code": {
+                  "const": "ellipsometer"
+                },
+                "artifact_ref": {
+                  "type": "object",
+                  "required": [
+                    "artifact_id"
+                  ],
+                  "properties": {
+                    "artifact_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "metadata": {
+                  "type": "object"
+                }
+              },
+              "additionalProperties": false
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "timeouts": {
+          "delivery_seconds": 60,
+          "acceptance_seconds": 120,
+          "execution_seconds": 3600,
+          "validation_seconds": 120
+        },
+        "inputs": {},
+        "execution_context": {
+          "single_run": true,
+          "test_flow": "ellipsometer",
+          "sample_id": "ELLIP-SAMPLE-01",
+          "experiment_batch_id": "ELLIP-EXAMPLE-R01"
+        }
+      }
+    },
+    "events": [
+      {
+        "schema_version": 1,
+        "message_id": "example:experiment:node.accepted",
+        "message_type": "node.accepted",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000003",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000005",
+        "gateway_id": "ellipsometer-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:01Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "completion_policy": "collection",
+          "business_event": "experiment.accepted"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:experiment:node.started",
+        "message_type": "node.started",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000003",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000005",
+        "gateway_id": "ellipsometer-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:02Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "completion_policy": "collection",
+          "business_event": "experiment.started"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:experiment:node.collecting",
+        "message_type": "node.collecting",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000003",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000005",
+        "gateway_id": "ellipsometer-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:03Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "completion_policy": "collection",
+          "business_event": "data.collect.started"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:experiment:node.completed",
+        "message_type": "node.completed",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000003",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000005",
+        "gateway_id": "ellipsometer-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:04Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "outputs": {
+            "package": {
+              "run_id": "00000000-0000-4000-8000-000000000001",
+              "sample_id": "ELLIP-SAMPLE-01",
+              "experiment_batch_id": "ELLIP-EXAMPLE-R01",
+              "instrument_code": "ellipsometer",
+              "metadata": {
+                "simulated": true
+              },
+              "artifact_ref": {
+                "artifact_id": "sim-ellipsometer-package"
+              }
+            }
+          },
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "completion_policy": "collection",
+          "business_event": "data.collect.completed"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:experiment:node.failed",
+        "message_type": "node.failed",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000003",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000005",
+        "gateway_id": "ellipsometer-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:05Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "error": "simulated failure; alternative to completion",
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "completion_policy": "collection",
+          "business_event": "experiment.failed"
+        }
+      }
+    ]
+  },
+  {
+    "command_topic": "scheduler-test.commands.ellipsometer-parser-01",
+    "events_topic": "scheduler-test.events",
+    "command": {
+      "schema_version": 1,
+      "message_id": "00000000-0000-4000-8000-000000000006",
+      "message_type": "command.execute",
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+      "node_id": "parse",
+      "node_run_id": "00000000-0000-4000-8000-000000000004",
+      "attempt": 1,
+      "command_id": "00000000-0000-4000-8000-000000000006",
+      "gateway_id": "ellipsometer-parser-01",
+      "adapter_id": "kafka_gateway",
+      "occurred_at": "2026-10-13T00:00:00Z",
+      "expires_at": "2026-10-13T00:03:00Z",
+      "fencing_generation": null,
+      "payload": {
+        "messaging_version": 2,
+        "operation": "data.parse",
+        "completion_policy": "collection",
+        "node_type": "data_parse",
+        "type_version": 1,
+        "executor_kind": "compute",
+        "config": {
+          "parser_id": "ellipsometer"
+        },
+        "input_ports": {
+          "package": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "run_id",
+                "sample_id",
+                "experiment_batch_id",
+                "instrument_code",
+                "artifact_ref"
+              ],
+              "properties": {
+                "run_id": {
+                  "type": "string",
+                  "minLength": 36,
+                  "maxLength": 36
+                },
+                "sample_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "experiment_batch_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "instrument_code": {
+                  "const": "ellipsometer"
+                },
+                "artifact_ref": {
+                  "type": "object",
+                  "required": [
+                    "artifact_id"
+                  ],
+                  "properties": {
+                    "artifact_id": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 128
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "metadata": {
+                  "type": "object"
+                }
+              },
+              "additionalProperties": false
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "output_ports": {
+          "result": {
+            "schema": {
+              "type": "object",
+              "required": [
+                "run_id",
+                "sample_id",
+                "experiment_batch_id",
+                "instrument_code",
+                "source_artifact_id",
+                "parsed_data"
+              ],
+              "properties": {
+                "run_id": {
+                  "type": "string",
+                  "minLength": 36,
+                  "maxLength": 36
+                },
+                "sample_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "experiment_batch_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 255
+                },
+                "instrument_code": {
+                  "const": "ellipsometer"
+                },
+                "source_artifact_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "parsed_data": {
+                  "type": "object",
+                  "minProperties": 1
+                },
+                "metadata": {
+                  "type": "object"
+                }
+              },
+              "additionalProperties": false
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "timeouts": {
+          "delivery_seconds": 60,
+          "acceptance_seconds": 120,
+          "execution_seconds": 3600,
+          "validation_seconds": 120
+        },
+        "inputs": {
+          "package": {
+            "run_id": "00000000-0000-4000-8000-000000000001",
+            "sample_id": "ELLIP-SAMPLE-01",
+            "experiment_batch_id": "ELLIP-EXAMPLE-R01",
+            "instrument_code": "ellipsometer",
+            "metadata": {
+              "simulated": true
+            },
+            "artifact_ref": {
+              "artifact_id": "sim-ellipsometer-package"
+            }
+          }
+        },
+        "execution_context": {
+          "single_run": true,
+          "test_flow": "ellipsometer",
+          "sample_id": "ELLIP-SAMPLE-01",
+          "experiment_batch_id": "ELLIP-EXAMPLE-R01"
+        }
+      }
+    },
+    "events": [
+      {
+        "schema_version": 1,
+        "message_id": "example:parse:node.accepted",
+        "message_type": "node.accepted",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000004",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000006",
+        "gateway_id": "ellipsometer-parser-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:01Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "completion_policy": "collection",
+          "business_event": "data.parse.accepted"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:parse:node.started",
+        "message_type": "node.started",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000004",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000006",
+        "gateway_id": "ellipsometer-parser-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:02Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "completion_policy": "collection",
+          "business_event": "data.parse.started"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:parse:node.collecting",
+        "message_type": "node.collecting",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000004",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000006",
+        "gateway_id": "ellipsometer-parser-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:03Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "completion_policy": "collection",
+          "business_event": "data.collect.started"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:parse:node.completed",
+        "message_type": "node.completed",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000004",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000006",
+        "gateway_id": "ellipsometer-parser-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:04Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "outputs": {
+            "result": {
+              "run_id": "00000000-0000-4000-8000-000000000001",
+              "sample_id": "ELLIP-SAMPLE-01",
+              "experiment_batch_id": "ELLIP-EXAMPLE-R01",
+              "instrument_code": "ellipsometer",
+              "metadata": {
+                "simulated": true
+              },
+              "source_artifact_id": "sim-ellipsometer-package",
+              "parsed_data": {
+                "simulated": true,
+                "fixture_record_count": 2
+              }
+            }
+          },
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "completion_policy": "collection",
+          "business_event": "data.collect.completed"
+        }
+      },
+      {
+        "schema_version": 1,
+        "message_id": "example:parse:node.failed",
+        "message_type": "node.failed",
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000004",
+        "attempt": 1,
+        "command_id": "00000000-0000-4000-8000-000000000006",
+        "gateway_id": "ellipsometer-parser-01",
+        "adapter_id": "kafka_gateway",
+        "occurred_at": "2026-10-13T00:00:05Z",
+        "expires_at": null,
+        "fencing_generation": null,
+        "payload": {
+          "error": "simulated failure; alternative to completion",
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "completion_policy": "collection",
+          "business_event": "data.parse.failed"
+        }
+      }
+    ]
+  }
+]

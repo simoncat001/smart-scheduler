@@ -11,7 +11,7 @@ from app.workflows.messaging import MessagingService
 from app.workflows.models import MessageInbox
 
 
-ROLES = ("engine", "publisher", "events", "model", "parser", "simulator")
+ROLES = ("engine", "publisher", "events", "parser", "simulator")
 
 
 def record_heartbeat(session, role, executor_id, now, *, instance_id="default", topic_prefix="scheduler", online=True):

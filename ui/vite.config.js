@@ -21,6 +21,12 @@ export default defineConfig(({ mode }) => {
         "/api": {
           target: proxyTarget,
           changeOrigin: true,
+          configure(proxy) {
+            proxy.on("proxyReq", (outgoing, incoming) => {
+              outgoing.setHeader("X-Forwarded-For", incoming.socket.remoteAddress || "unknown");
+              outgoing.setHeader("X-Forwarded-Host", incoming.headers.host || "unknown");
+            });
+          },
         },
       },
     },
@@ -34,9 +40,6 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (id.includes("node_modules/echarts")) {
-              return "echarts";
-            }
             if (id.includes("node_modules/vue")) {
               return "vue";
             }

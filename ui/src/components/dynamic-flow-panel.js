@@ -2,15 +2,17 @@ import { markRaw } from "vue";
 import { VueFlow } from "@vue-flow/core";
 import { ZoomIn, ZoomOut, Maximize, Radio, X, RefreshCw } from "lucide-vue-next";
 import WorkflowNode from "./workflow-node.js";
+import { AnalysisResult } from "./lazy.js";
 import { toFlowGraph } from "../workflow-graph.js";
 import { runtimeToMonitor, availableNodeOperations } from "../workflow-monitor.js";
 import { workflowApi } from "../workflow-api.js";
+import { createRequestId } from "../request-id.js";
 
 export default {
   name: "DynamicFlowPanel",
-  components: { VueFlow, WorkflowNode, ZoomIn, ZoomOut, Maximize, Radio, X, RefreshCw },
-  props: { runtime: { type: Object, required: true }, health: Object, scheduleName: String, batchLabel: String, height: { type: String, default: "677px" } },
-  emits: ["refresh"],
+  components: { VueFlow, WorkflowNode, AnalysisResult, ZoomIn, ZoomOut, Maximize, Radio, X, RefreshCw },
+  props: { runtime: { type: Object, required: true }, health: Object, scheduleName: String, batchLabel: String, showRecords: Boolean, height: { type: String, default: "677px" } },
+  emits: ["refresh", "inspect-node"],
   data() {
     return { flow: null, flowNodes: [], flowEdges: [], selectedId: "", showHealth: false, error: "", busy: false,
       actor: "", reason: "", approvalJson: "{}", request: null, requestSignature: "", geometryKey: "", needsFit: true };
@@ -29,7 +31,7 @@ export default {
       const states = new Map(monitor.nodes.map(node => [node.code, node]));
       this.flowNodes = mapped.nodes.map(node => ({ ...node, data: { ...node.data, state: states.get(node.id) } }));
       this.flowEdges = mapped.edges.map(edge => ({ ...edge,
-        animated: ["running", "queued", "accepted"].includes(states.get(edge.target)?.rawStatus),
+        animated: ["running", "collecting", "queued", "accepted"].includes(states.get(edge.target)?.rawStatus),
         class: states.get(edge.source)?.rawStatus === "completed" ? "wf-edge-completed" : "wf-edge-pending",
       }));
       const key = JSON.stringify([this.runtime.run_id, this.runtime.workflow_version_id, monitor.graph.positions]);
@@ -57,7 +59,7 @@ export default {
         } else operation.attempt = this.selectedNode.attempt;
         const signature = JSON.stringify([this.selectedNode.nodeRunId, operation]);
         if (!this.request || signature !== this.requestSignature) {
-          this.request = { ...operation, request_id: crypto.randomUUID() }; this.requestSignature = signature;
+          this.request = { ...operation, request_id: createRequestId() }; this.requestSignature = signature;
         }
         this.busy = true;
         await workflowApi.operate(this.selectedNode.nodeRunId, this.request);
@@ -82,7 +84,9 @@ export default {
           <template v-if="showHealth"><pre>{{ JSON.stringify(health || {status:'未加载'},null,2) }}</pre><button class="wf-command" @click="$emit('refresh')"><RefreshCw :size="16" />刷新</button></template>
           <template v-else>
             <p class="wf-node-id">{{ selectedNode.code }} · 尝试 {{ selectedNode.attempt }} · {{ selectedNode.statusLabel }}</p>
+            <button v-if="showRecords" class="wf-command wf-primary" @click="$emit('inspect-node',selectedNode.nodeRunId); selectedId=''">查看完整执行记录 →</button>
             <p v-if="selectedNode.error" class="wf-error">{{ selectedNode.error }}</p>
+            <AnalysisResult v-if="selectedNode.type === 'inference_analysis'" :result="selectedNode.outputs.result" :status="selectedNode.rawStatus" />
             <h3>输出</h3><pre>{{ JSON.stringify(selectedNode.outputs,null,2) }}</pre>
             <fieldset v-if="canRetry || canCancel || selectedNode.rawStatus === 'waiting_approval'" :disabled="busy">
               <label class="wf-field">操作人<input v-model="actor" maxlength="120" /></label><label class="wf-field">原因<textarea v-model="reason" rows="2" maxlength="1000"></textarea></label>

@@ -22,12 +22,6 @@ class ManageDbRecord:
 
 
 @dataclass(slots=True)
-class ManageDbSearchResult:
-    total: int
-    items: list[ManageDbRecord]
-
-
-@dataclass(slots=True)
 class ManageDbCredentials:
     base_url: str
     username: str
@@ -93,120 +87,20 @@ class ManageDbClient:
             )
         return body
 
-    def search_development_data(
-        self,
-        *,
-        conditions: list[dict[str, Any]] | None = None,
-        logic: str = "and",
-        template_id: str | None = None,
-        data_category: str | None = None,
-        template_type: str | None = None,
-        created_by: str | None = None,
-        review_statuses: list[str] | None = None,
-        include_deleted: bool = False,
-        deleted_only: bool = False,
-        start: int = 0,
-        size: int = 50,
-    ) -> ManageDbSearchResult:
-        base_url = self._resolve_base_url({})
-        if not base_url:
-            raise ManageDbClientError(
-                "manage_db base URL is not configured; set SMART_CHEDULER_MANAGE_DB_BASE_URL"
-            )
-
-        payload = self._request_payload(
-            "POST",
-            urljoin(base_url.rstrip("/") + "/", "api/development-data/json-search"),
-            json_data={
-                "conditions": conditions or [],
-                "logic": logic,
-                "template_id": template_id,
-                "data_category": data_category,
-                "template_type": template_type,
-                "created_by": created_by,
-                "review_statuses": review_statuses,
-                "include_deleted": include_deleted,
-                "deleted_only": deleted_only,
-                "start": start,
-                "size": size,
-            },
-        )
-        if not isinstance(payload, dict):
-            raise ManageDbClientError("unexpected manage_db search response shape")
-
-        raw_items = payload.get("items")
-        if not isinstance(raw_items, list):
-            raise ManageDbClientError("manage_db search response has no items list")
-
-        items: list[ManageDbRecord] = []
-        for item in raw_items:
-            if not isinstance(item, dict):
-                continue
-            try:
-                items.append(
-                    self._coerce_record(
-                        item,
-                        source_url=urljoin(
-                            base_url.rstrip("/") + "/",
-                            f"api/development-data/{item.get('id')}",
-                        ),
-                        default_record_id=item.get("id"),
-                        base_url=base_url,
-                    )
-                )
-            except ManageDbClientError:
-                continue
-
-        total = payload.get("total", len(items))
-        try:
-            total_count = int(total)
-        except (TypeError, ValueError):
-            total_count = len(items)
-
-        return ManageDbSearchResult(total=total_count, items=items)
-
     def _request_json(
         self,
         method: str,
         url: str,
         *,
         form_data: dict[str, Any] | None = None,
-        json_data: dict[str, Any] | None = None,
         retry_on_unauthorized: bool = True,
     ) -> dict[str, Any]:
-        parsed = self._request_payload(
-            method,
-            url,
-            form_data=form_data,
-            json_data=json_data,
-            retry_on_unauthorized=retry_on_unauthorized,
-        )
-        if not isinstance(parsed, dict):
-            raise ManageDbClientError(f"manage_db returned unexpected JSON from {url}")
-        return parsed
-
-    def _request_payload(
-        self,
-        method: str,
-        url: str,
-        *,
-        form_data: dict[str, Any] | None = None,
-        json_data: dict[str, Any] | None = None,
-        retry_on_unauthorized: bool = True,
-    ) -> Any:
-        if form_data is not None and json_data is not None:
-            raise ManageDbClientError("manage_db request cannot use form_data and json_data together")
-
         headers: dict[str, str] = {"Accept": "application/json"}
         body: bytes | None = None
         if form_data is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             body = urlencode(form_data).encode("utf-8")
-        if json_data is not None:
-            headers["Content-Type"] = "application/json"
-            body = json.dumps(json_data, ensure_ascii=False).encode("utf-8")
-
-        if form_data is None:
+        else:
             token = self._ensure_access_token(url_hint=url)
             if token:
                 headers["Authorization"] = f"Bearer {token}"
@@ -219,11 +113,9 @@ class ManageDbClient:
         )
         if status_code == 401 and form_data is None and retry_on_unauthorized and headers.get("Authorization"):
             self._access_token = None
-            return self._request_payload(
+            return self._request_json(
                 method,
                 url,
-                form_data=form_data,
-                json_data=json_data,
                 retry_on_unauthorized=False,
             )
         if status_code >= 400:
@@ -233,9 +125,12 @@ class ManageDbClient:
             )
 
         try:
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
         except ValueError as exc:
             raise ManageDbClientError(f"manage_db returned invalid JSON from {url}") from exc
+        if not isinstance(parsed, dict):
+            raise ManageDbClientError(f"manage_db returned unexpected JSON from {url}")
+        return parsed
 
     def _ensure_access_token(self, *, url_hint: str | None = None) -> str | None:
         if self._access_token:

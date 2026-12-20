@@ -1,16 +1,20 @@
 # Durable Domain Executors: Phase 6
 
-Date: 2026-10-12. Backend only; homepage geometry/themes remain unchanged.
-Runtime uses local MySQL. No equipment registration, capacity control or resource
-reservations. No production DDL, environment rewrite, broker, worker or hardware
-service was started during implementation.
+For explicit V2 per-executor routing, experiment/collection/parser lifecycle names,
+and the new simulation template, see [Executor Business Messaging](executor-business-protocol.md).
+The shared compute-topic examples below are V1 compatibility mode only.
+
+The original executor examples (2026-10-12) use local MySQL.
+[Optional admission control](workflow-scheduling.md#智能调度中心) acts before command
+creation and leaves the executor message format unchanged.
 
 ## Durable Execution Path
 
 The engine freezes execution/version/node/attempt/command IDs, declared port
-schemas, executor kind, timeouts and round context. A role-specific Kafka consumer
-reserves exact inbox identity and commits one `ExecutorJob` plus acceptance-event
-outbox before its offset. Database failure prevents acknowledgement.
+schemas, executor kind, timeouts and round context. A local parser or simulator
+consumer reserves the exact inbox identity and commits one `ExecutorJob` plus
+an acceptance-event outbox before acknowledging the Kafka message. Database
+failure prevents acknowledgement.
 
 A separate computation loop claims work and commits that claim, then invokes
 adapters without database transactions or Kafka polling locks open. Short lease
@@ -29,34 +33,6 @@ Old commands lacking immutable port/kind/timeout descriptors are refused, not
 filled from the latest definition. Reconcile before creating a new pinned round;
 no backfill/adoption was performed.
 
-## Pinned MAT Adapter
-
-Built-in model ID: `mat-materials`. Version: `mat-sha256:<digest>`, over configured
-model config and six existing JSON/CSV result artifacts. The worker hashes and
-parses the same captured bytes, never the legacy mutable cache. Changed files fail
-the pinned version instead of selecting a newer model. Retain version-specific
-artifact directories while jobs run.
-
-Existing MAT candidate/space/process functions receive explicit artifacts. This
-selects from existing trained results, not online retraining or fresh global
-Bayesian optimization. No shared model-file writes, latest-schedule query,
-historical inference backfill or training download.
-
-Inspect configured version without MySQL/Kafka connection or worker startup:
-
-```sh
-cd /Users/liye/Code/feed_back_sys/smart_scheduler/backend
-/opt/anaconda3/envs/dev/bin/python -m app.workflows.worker model --describe-model
-```
-
-Use its ID/version in a draft before publishing. The template's `unconfigured`
-version intentionally cannot be published. Worker artifact paths must match.
-Input-free model nodes support initial selection. Feedback selection requires
-named `xrd`, `eds`, `nanoindentation` inputs with phase, measured composition and
-positive finite hardness. At target hardness, choose a nearby unused candidate;
-otherwise reuse candidate order. Compact used-composition history comes from the
-command, not a database query while the adapter runs.
-
 ## Parser and Simulator
 
 `data_parse` / `manage_db` takes one declared package-reference input and one
@@ -73,23 +49,28 @@ calibration or actual Kafka connection.
 
 ## Explicit Workers
 
-After reviewed initialization/test-cluster setup, run roles explicitly. These are
-instructions, not services started by this phase:
+Publisher/events may alternatively run inside the API service using the explicit
+[embedded messaging configuration](../backend/README.md#内置-kafka-消息服务).
+In that mode omit the separate publisher/events commands below. Start engine,
+parser and simulator workers separately. The Kafka broker is an external service. Use one deployment mode for message
+collection/publication and an isolated namespace/database for testing.
+
+After reviewing initialization and test-cluster setup, start the required workers explicitly.
 
 ```sh
 /opt/anaconda3/envs/dev/bin/python -m app.workflows.worker engine
 /opt/anaconda3/envs/dev/bin/python -m app.workflows.worker publisher
 /opt/anaconda3/envs/dev/bin/python -m app.workflows.worker events
-/opt/anaconda3/envs/dev/bin/python -m app.workflows.worker model --executor-id model-worker
 /opt/anaconda3/envs/dev/bin/python -m app.workflows.worker parser --executor-id parser-worker
 /opt/anaconda3/envs/dev/bin/python -m app.workflows.worker simulator --executor-id device-gateway --enable-simulator
 ```
 
 Domain executor ID must match the node's gateway ID; explicit
 `SMART_CHEDULER_WORKER_EXECUTOR_ID` also supplies it. Equivalent replicas share
-ID/group. Command groups differ from engine events. Compute topics are shared by
-role; foreign logical gateway commands are rejected, not executed. Prefer one
-logical gateway per compute role and one workflow namespace/prefix per MySQL DB.
+ID/group. Command groups differ from engine events. Each V1 compute topic is
+shared by its executor type. Consumers reject commands addressed to a different
+gateway. Prefer one logical gateway per V1 compute topic and one workflow
+namespace/prefix per MySQL DB.
 
 `--once` handles one acceptance cycle and at most one job. Continuous mode keeps
 polling separate from computation. Job lease defaults to 120 seconds, bounded
@@ -112,24 +93,6 @@ and accepted commands that expire before start, become `needs_attention` and emi
 `node.needs_attention`; device work is never automatically replayed. A deadline
 does not authorize another physical start.
 
-## Designated Next-Round Plan
-
-Structured proposals carry candidate/exhausted status, exact source execution,
-pinned model ID/version, optional `next_payload`, summary/confidence. Other model
-outputs remain ordinary data. Each model node retains separate output and
-recommendation; none is flattened into the legacy single-row inference projection.
-
-Only `decision_node_id`, after whole-run success, updates its schedule plan once.
-It never dispatches equipment inside the event transaction. Pinned model config
-`next_round_delay_seconds` defaults to 3600 (1-604800); a later normal tick creates
-one next round under the existing exclusion guard. Paused schedules stay paused;
-exhausted candidates pause auto scheduling. Failed/stale sources cannot replace
-a later plan; round ordinals disambiguate database timestamp ties.
-
-Operator payload edits during a run supersede its old proposal. The captured
-schedule-payload digest no longer matches; recommendation becomes `superseded`
-and the operator's payload remains. No legacy auto-inference/dispatch hook runs.
-
 ## Health and Verification
 
 Workers record per-instance heartbeats. Messaging health reports fresh `online`,
@@ -138,13 +101,4 @@ instances. This is freshness, not proof of device inactivity, live broker or job
 success. Broker stays `unknown` (no probe). Heartbeats are excluded from message
 backlog counts. No credentials/bootstrap addresses are exposed.
 
-Final: 229 focused tests passed (9.87s); full suite 257 passed / same ten
-pre-existing failures (118.89s), exit 1. Full evidence:
-`.superpowers/sdd/2026-10-10-kafka-workflow-implementation/phase6-suite-final-verified.log`.
-The full simulated graph confirms pinned MAT round completion and exactly one
-delayed next round. Independent bounded recheck passed 11 targeted tests and 7
-isolated checks; no remaining P1/P2 findings. The corrected fault test asserts
-that a real OperationalError was injected before result commit.
-Isolated database/transport checks do not prove real Kafka/MySQL races or physical
-safety. Builder/monitor and real disposable MySQL/Kafka integration remain Tasks
-7/8. No production equipment activation for preview.
+The isolated workflow tests cover historical command retirement, parser job recovery and transient result commit failure.

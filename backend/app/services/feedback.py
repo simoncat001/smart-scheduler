@@ -2,24 +2,18 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
-import logging
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.config import get_settings
 from app.enums import ExecutionStatus, FeedbackOutcome, ScheduleStatus
-from app.materials import enrich_feedback_observation, is_tizrnbv_hardness_loop, validate_tizrnbv_feedback
+from app.materials import enrich_feedback_observation, validate_tizrnbv_feedback
 from app.models import Execution, FeedbackEvent, Schedule, utcnow
 from app.schemas import FeedbackCreate
 from app.services.exceptions import ConflictError, NotFoundError
-from app.services.model_inference import ModelInferenceService
 from app.services.state_projection import StateProjectionService
 from app.workflows.ownership import (is_workflow_execution, bound_version_id,
                                      require_legacy_execution)
-
-
-logger = logging.getLogger(__name__)
 
 
 def _clamp(value: float, lower: float, upper: float) -> float:
@@ -39,7 +33,6 @@ def _merge_observation(base: dict[str, object], patch: dict[str, object]) -> dic
 class FeedbackService:
     def __init__(self, session: Session) -> None:
         self.session = session
-        self.settings = get_settings()
 
     def submit_feedback(
         self,
@@ -127,7 +120,7 @@ class FeedbackService:
         if feedback.outcome != expected:
             raise ConflictError("feedback outcome does not match the workflow result")
         active = self.session.scalar(select(NodeRun.id).where(
-            NodeRun.run_id == execution_id, NodeRun.status.in_(["queued", "accepted", "running", "needs_attention", "cancel_requested"]),
+            NodeRun.run_id == execution_id, NodeRun.status.in_(["queued", "accepted", "running", "collecting", "needs_attention", "cancel_requested"]),
         ).limit(1).with_for_update())
         if active:
             raise ConflictError("workflow still has unresolved parallel attempts")
@@ -229,6 +222,8 @@ class FeedbackService:
             schedule.status = ScheduleStatus.PAUSED.value
             schedule.next_run_at = now + timedelta(seconds=schedule.base_interval_seconds)
             if not workflow_finalization:
+                StateProjectionService(self.session).sync_execution(
+                    execution, campaign_id=dispatch_payload.get("campaign_id"), now=now, record_context=True)
                 return
         if workflow_finalization and outcome == FeedbackOutcome.FAILURE:
             schedule.status = ScheduleStatus.PAUSED.value
@@ -241,47 +236,13 @@ class FeedbackService:
             )
         )
 
-        next_dispatch_plan = None if workflow_finalization else self._maybe_auto_dispatch_next_candidate(
-            execution=execution,
-            schedule=schedule,
-            dispatch_payload=dispatch_payload,
-            normalized_observation=normalized_observation,
-            outcome=outcome,
-            now=now,
-        )
-        next_execution = None
-        if next_dispatch_plan is not None:
-            normalized_observation = _merge_observation(
-                normalized_observation,
-                {
-                    "auto_dispatch": {
-                        "scheduled": True,
-                        "triggered": False,
-                        "next_execution_id": None,
-                        "next_experiment_batch_id": next_dispatch_plan.get("experiment_batch_id"),
-                        "next_round_index": next_dispatch_plan.get("experiment_round_index"),
-                        "mat_model_candidate_rank": next_dispatch_plan.get(
-                            "mat_model_candidate_rank"
-                        ),
-                        "scheduled_for": next_dispatch_plan.get("scheduled_for"),
-                    }
-                },
-            )
-            serialized_observation = json.dumps(
-                normalized_observation, separators=(",", ":"), sort_keys=True
-            )
-            execution.feedback_observation = serialized_observation
-            event.observation = serialized_observation
-
         from app.services.closed_loop import ClosedLoopService
 
-        final_observation = json.loads(execution.feedback_observation or "{}")
         ClosedLoopService(self.session).record_feedback(
             schedule=schedule,
             execution=execution,
             outcome=outcome.value,
-            observation=final_observation,
-            next_execution=next_execution,
+            observation=normalized_observation,
             now=now,
         )
         campaign_id = dispatch_payload.get("campaign_id")
@@ -289,95 +250,8 @@ class FeedbackService:
             execution,
             campaign_id=None if campaign_id in (None, "") else str(campaign_id),
             now=now,
-            workflow_authoritative=workflow_finalization,
+            workflow_authoritative=workflow_finalization, record_context=True,
         )
-
-    def _maybe_auto_dispatch_next_candidate(
-        self,
-        *,
-        execution: Execution,
-        schedule: Schedule,
-        dispatch_payload: dict[str, object],
-        normalized_observation: dict[str, object],
-        outcome: FeedbackOutcome,
-        now: datetime,
-    ) -> dict[str, object] | None:
-        if schedule.status != ScheduleStatus.ACTIVE.value:
-            return None
-        if outcome not in {FeedbackOutcome.SUCCESS, FeedbackOutcome.PARTIAL}:
-            return None
-        if not is_tizrnbv_hardness_loop(dispatch_payload):
-            return None
-        if not bool(normalized_observation.get("closed_loop_ready")):
-            return None
-
-        from app.services.recommendations import RecommendationService
-        from app.services.scheduler import SchedulerService
-
-        inference_service = ModelInferenceService(self.session)
-        inference_service.record_started(
-            schedule_id=schedule.id,
-            source_execution_id=execution.id,
-            started_at=now,
-        )
-        recommendation = RecommendationService(self.session).recommend_for_schedule(schedule)
-        recommendation_id = recommendation.recommendation_id
-        if recommendation.suggested_payload.get("next_action") != "run_mat_model_candidate":
-            inference_service.record_result(
-                schedule_id=schedule.id,
-                source_execution_id=execution.id,
-                recommendation_id=recommendation_id,
-                status="refreshed"
-                if recommendation.suggested_payload.get("mat_model_online_refresh_applied")
-                else "failed",
-                summary=recommendation.summary,
-                payload=recommendation.suggested_payload,
-                completed_at=now,
-                error=""
-                if recommendation.suggested_payload.get("mat_model_online_refresh_applied")
-                else "next_action is not run_mat_model_candidate",
-            )
-            return None
-        if recommendation.suggested_payload.get("mat_model_candidate_rank") is None:
-            inference_service.record_result(
-                schedule_id=schedule.id,
-                source_execution_id=execution.id,
-                recommendation_id=recommendation_id,
-                status="refreshed",
-                summary=recommendation.summary,
-                payload=recommendation.suggested_payload,
-                completed_at=now,
-                error="candidate rank is missing",
-            )
-            return None
-        scheduled_for = now + timedelta(
-            seconds=max(0, int(self.settings.mat_model_auto_dispatch_delay_seconds))
-        )
-        SchedulerService(self.session).update_payload_and_schedule(
-            schedule,
-            recommendation.suggested_payload,
-            run_at=scheduled_for,
-        )
-        inference_service.record_result(
-            schedule_id=schedule.id,
-            source_execution_id=execution.id,
-            recommendation_id=recommendation_id,
-            status="dispatch_scheduled",
-            summary=recommendation.summary,
-            payload=recommendation.suggested_payload,
-            completed_at=now,
-            scheduled_for=scheduled_for,
-        )
-        return {
-            "experiment_batch_id": recommendation.suggested_payload.get("experiment_batch_id"),
-            "experiment_round_index": recommendation.suggested_payload.get(
-                "experiment_round_index"
-            ),
-            "mat_model_candidate_rank": recommendation.suggested_payload.get(
-                "mat_model_candidate_rank"
-            ),
-            "scheduled_for": scheduled_for.isoformat(),
-        }
 
     @staticmethod
     def _execution_status(outcome: FeedbackOutcome) -> ExecutionStatus:

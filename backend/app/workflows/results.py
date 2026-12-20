@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -8,12 +8,15 @@ import json
 from sqlalchemy import select
 
 from app.models import DataPackage, Execution
+from app.services.data_packages import VALIDATED_STATUSES, apply_data_package_snapshot
 from app.services.exceptions import ConflictError, NotFoundError
 from app.workflows.definitions import canonical_json
 from app.workflows.engine import WorkflowEngine, db_time, validated_ports
 from app.workflows.messaging import MessagingService
 from app.workflows.models import MessageInbox, NodeAttempt, NodeDataPackageLink, NodeRun, WorkflowRun, WorkflowVersion
 from app.workflows.schemas import EventDisposition, MessageEnvelope, WorkflowGraph
+from app.workflows.protocol import event_payload
+from app.workflows.run_context import capture_run_context
 
 
 WAITING_RESULTS = {"queued", "accepted", "running", "needs_attention", "cancel_requested"}
@@ -182,7 +185,8 @@ class ResultService:
             payload = {"error": note or "HTTP upload reported failure"} if kind == "node.failed" else {"note": note}
         event = command.model_copy(update={
             "message_id": "http:" + hashlib.sha256(request_id.encode()).hexdigest(),
-            "message_type": kind, "expires_at": None, "payload": payload,
+            "message_type": kind, "occurred_at": db_time(now).replace(tzinfo=UTC),
+            "expires_at": None, "payload": event_payload(command, kind, payload),
         })
         disposition = self.messages.ingest(event.model_dump_json().encode(), "http-result", now)
         if disposition not in {EventDisposition.APPLIED, EventDisposition.DUPLICATE}:
@@ -197,8 +201,6 @@ class ResultService:
             return EventDisposition.DUPLICATE
         attempt, _ = self._current(attempt)
         if data_package_id:
-            from app.services.closed_loop import VALIDATED_STATUSES
-
             package = self.session.get(DataPackage, data_package_id)
             node = self.session.get(NodeRun, attempt.node_run_id)
             if package is None or package.execution_id != node.run_id:
@@ -216,6 +218,7 @@ class ResultService:
                 raise ConflictError("data package is not a validated result owned by this node attempt")
             if existing is None:
                 self.session.add(NodeDataPackageLink(node_attempt_id=attempt.id, data_package_id=package.id, created_at=now))
+                self.session.flush()
         disposition = self._apply(attempt, request_id, observation, now)
         row.status = disposition.value
         self.session.flush()
@@ -244,9 +247,8 @@ class ResultService:
         return execution
 
     def ingest_package(self, payload, prepared, now):
-        from app.services.closed_loop import VALIDATED_STATUSES, _apply_data_package_snapshot
-
-        row, fresh = self.reserve(payload.request_id, upload_request("data-package", payload), now)
+        request = upload_request("data-package", payload)
+        row, fresh = self.reserve(payload.request_id, request, now)
         if not fresh:
             result = json.loads(row.envelope_json)["result"]
             package = self.session.get(DataPackage, result["data_package_id"])
@@ -255,7 +257,7 @@ class ResultService:
                                       batch_id=payload.experiment_batch_id, task_id=payload.task_id)
         if not payload.component_id:
             raise ConflictError("workflow data package requires component_id")
-        attempt = self._prepared_attempt(prepared, upload_request("data-package", payload), execution.id,
+        attempt = self._prepared_attempt(prepared, request, execution.id,
                                          payload.instrument_code, payload.component_id)
         attempt, _ = self._current(attempt)
         context = MessageEnvelope.model_validate_json(attempt.command_json).payload["execution_context"]
@@ -272,18 +274,18 @@ class ResultService:
             sample_id=payload.sample_id or context.get("sample_id"), package_kind=payload.package_kind,
             template_id=payload.template_id, template_version=payload.template_version,
             validation_status=payload.validation_status, manage_db_record_id=payload.manage_db_record_id,
-            raw_files_json=canonical_json(payload.raw_files), metadata_json=canonical_json(payload.metadata),
-            process_data_json=canonical_json(payload.process_data), result_data_json=canonical_json(payload.result_data),
-            log_data_json=canonical_json(payload.log_data), scheduler_observation_json=canonical_json(observation),
-            standard_data_ref_json=canonical_json(standard_ref), note=payload.note, created_at=now, updated_at=now,
+            result_data_json=canonical_json(payload.result_data), note=payload.note, created_at=now,
         )
-        _apply_data_package_snapshot(package, standard_ref=standard_ref, scheduler_observation=observation,
-                                     manage_db_record=live_record, fetched_at=now)
+        apply_data_package_snapshot(package, standard_ref=standard_ref, scheduler_observation=observation,
+                                    manage_db_record=live_record, fetched_at=now)
         self.session.add(package)
         self.session.flush()
         self.session.add(NodeDataPackageLink(node_attempt_id=attempt.id, data_package_id=package.id, created_at=now))
+        self.session.flush()
         if payload.validation_status in VALIDATED_STATUSES:
             self._apply(attempt, payload.request_id, observation, now)
+        else:
+            capture_run_context(self.session, execution.id)
         row.status = EventDisposition.APPLIED.value
         row.envelope_json = canonical_json({"request": json.loads(row.envelope_json)["request"],
                                            "result": {"data_package_id": package.id}})

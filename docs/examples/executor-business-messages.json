@@ -1,0 +1,502 @@
+[
+  {
+    "command_topic": "scheduler-test.commands.device-01",
+    "events_topic": "scheduler-test.events",
+    "command": {
+      "schema_version": 1,
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+      "attempt": 1,
+      "fencing_generation": null,
+      "message_id": "00000000-0000-4000-8000-000000000010",
+      "message_type": "command.execute",
+      "node_id": "experiment",
+      "node_run_id": "00000000-0000-4000-8000-000000000020",
+      "command_id": "00000000-0000-4000-8000-000000000010",
+      "gateway_id": "device-01",
+      "adapter_id": "simulator",
+      "occurred_at": "2026-10-13T00:00:00Z",
+      "expires_at": "2026-10-13T00:03:00Z",
+      "payload": {
+        "messaging_version": 2,
+        "operation": "experiment.execute",
+        "node_type": "instrument_task",
+        "type_version": 1,
+        "executor_kind": "device",
+        "input_ports": {},
+        "output_ports": {
+          "result": {
+            "schema": {
+              "type": "object",
+              "minProperties": 1
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "timeouts": {
+          "delivery_seconds": 60,
+          "acceptance_seconds": 120,
+          "execution_seconds": 3600,
+          "validation_seconds": 120
+        },
+        "config": {
+          "instrument_code": "xrd",
+          "action": "execute"
+        },
+        "inputs": {},
+        "execution_context": {
+          "sample_id": "sample-01",
+          "experiment_batch_id": "TEST-R01"
+        }
+      }
+    },
+    "events": [
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "experiment-accepted-01",
+        "message_type": "node.accepted",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000020",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "device-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:01Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "business_event": "experiment.accepted"
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "experiment-started-01",
+        "message_type": "node.started",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000020",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "device-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:02Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "business_event": "experiment.started"
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "experiment-completed-01",
+        "message_type": "node.completed",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000020",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "device-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:03Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "business_event": "experiment.completed",
+          "outputs": {
+            "result": {
+              "xrd_phase": "simulated-bcc",
+              "simulated": true,
+              "instrument_code": "xrd"
+            }
+          }
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "experiment-failed-01",
+        "message_type": "node.failed",
+        "node_id": "experiment",
+        "node_run_id": "00000000-0000-4000-8000-000000000020",
+        "command_id": "00000000-0000-4000-8000-000000000010",
+        "gateway_id": "device-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:04Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "experiment.execute",
+          "business_event": "experiment.failed",
+          "error": "example failure; alternative to completion"
+        }
+      }
+    ]
+  },
+  {
+    "command_topic": "scheduler-test.commands.collector-01",
+    "events_topic": "scheduler-test.events",
+    "command": {
+      "schema_version": 1,
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+      "attempt": 1,
+      "fencing_generation": null,
+      "message_id": "00000000-0000-4000-8000-000000000011",
+      "message_type": "command.execute",
+      "node_id": "collect",
+      "node_run_id": "00000000-0000-4000-8000-000000000021",
+      "command_id": "00000000-0000-4000-8000-000000000011",
+      "gateway_id": "collector-01",
+      "adapter_id": "simulator",
+      "occurred_at": "2026-10-13T00:00:00Z",
+      "expires_at": "2026-10-13T00:03:00Z",
+      "payload": {
+        "messaging_version": 2,
+        "operation": "data.collect",
+        "node_type": "data_collect",
+        "type_version": 1,
+        "executor_kind": "device",
+        "input_ports": {
+          "experiment": {
+            "schema": {
+              "type": "object",
+              "minProperties": 1
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "output_ports": {
+          "package": {
+            "schema": {
+              "type": "object",
+              "minProperties": 1
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "timeouts": {
+          "delivery_seconds": 60,
+          "acceptance_seconds": 120,
+          "execution_seconds": 3600,
+          "validation_seconds": 120
+        },
+        "config": {
+          "instrument_code": "xrd",
+          "source_kind": "artifact",
+          "source_id": "xrd-store"
+        },
+        "inputs": {
+          "experiment": {
+            "xrd_phase": "simulated-bcc",
+            "simulated": true,
+            "instrument_code": "xrd"
+          }
+        },
+        "execution_context": {
+          "sample_id": "sample-01",
+          "experiment_batch_id": "TEST-R01"
+        }
+      }
+    },
+    "events": [
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "collect-accepted-01",
+        "message_type": "node.accepted",
+        "node_id": "collect",
+        "node_run_id": "00000000-0000-4000-8000-000000000021",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "collector-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:01Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.collect",
+          "business_event": "data.collect.accepted"
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "collect-started-01",
+        "message_type": "node.started",
+        "node_id": "collect",
+        "node_run_id": "00000000-0000-4000-8000-000000000021",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "collector-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:02Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.collect",
+          "business_event": "data.collect.started"
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "collect-completed-01",
+        "message_type": "node.completed",
+        "node_id": "collect",
+        "node_run_id": "00000000-0000-4000-8000-000000000021",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "collector-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:03Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.collect",
+          "business_event": "data.collect.completed",
+          "outputs": {
+            "package": {
+              "run_id": "00000000-0000-4000-8000-000000000001",
+              "sample_id": "sample-01",
+              "experiment_batch_id": "TEST-R01",
+              "instrument_code": "xrd",
+              "metadata": {
+                "simulated": true,
+                "source_kind": "artifact",
+                "source_id": "xrd-store"
+              },
+              "standard_data_ref": {
+                "source_system": "simulator",
+                "artifact_id": "00000000-0000-4000-8000-000000000012"
+              },
+              "scheduler_observation": {
+                "xrd_phase": "simulated-bcc"
+              }
+            }
+          }
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "collect-failed-01",
+        "message_type": "node.failed",
+        "node_id": "collect",
+        "node_run_id": "00000000-0000-4000-8000-000000000021",
+        "command_id": "00000000-0000-4000-8000-000000000011",
+        "gateway_id": "collector-01",
+        "adapter_id": "simulator",
+        "occurred_at": "2026-10-13T00:00:04Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.collect",
+          "business_event": "data.collect.failed",
+          "error": "example failure; alternative to completion"
+        }
+      }
+    ]
+  },
+  {
+    "command_topic": "scheduler-test.commands.parser-01",
+    "events_topic": "scheduler-test.events",
+    "command": {
+      "schema_version": 1,
+      "run_id": "00000000-0000-4000-8000-000000000001",
+      "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+      "attempt": 1,
+      "fencing_generation": null,
+      "message_id": "00000000-0000-4000-8000-000000000012",
+      "message_type": "command.execute",
+      "node_id": "parse",
+      "node_run_id": "00000000-0000-4000-8000-000000000022",
+      "command_id": "00000000-0000-4000-8000-000000000012",
+      "gateway_id": "parser-01",
+      "adapter_id": "manage_db",
+      "occurred_at": "2026-10-13T00:00:00Z",
+      "expires_at": "2026-10-13T00:03:00Z",
+      "payload": {
+        "messaging_version": 2,
+        "operation": "data.parse",
+        "node_type": "data_parse",
+        "type_version": 1,
+        "executor_kind": "compute",
+        "input_ports": {
+          "package": {
+            "schema": {
+              "type": "object",
+              "minProperties": 1
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "output_ports": {
+          "result": {
+            "schema": {
+              "type": "object",
+              "minProperties": 1
+            },
+            "required": true,
+            "use_default": false,
+            "default": null
+          }
+        },
+        "timeouts": {
+          "delivery_seconds": 60,
+          "acceptance_seconds": 120,
+          "execution_seconds": 3600,
+          "validation_seconds": 120
+        },
+        "config": {
+          "parser_id": "manage_db"
+        },
+        "inputs": {
+          "package": {
+            "run_id": "00000000-0000-4000-8000-000000000001",
+            "sample_id": "sample-01",
+            "experiment_batch_id": "TEST-R01",
+            "instrument_code": "xrd",
+            "metadata": {
+              "simulated": true,
+              "source_kind": "artifact",
+              "source_id": "xrd-store"
+            },
+            "standard_data_ref": {
+              "source_system": "simulator",
+              "artifact_id": "00000000-0000-4000-8000-000000000012"
+            },
+            "scheduler_observation": {
+              "xrd_phase": "simulated-bcc"
+            }
+          }
+        },
+        "execution_context": {
+          "sample_id": "sample-01",
+          "experiment_batch_id": "TEST-R01"
+        }
+      }
+    },
+    "events": [
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "parse-accepted-01",
+        "message_type": "node.accepted",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000022",
+        "command_id": "00000000-0000-4000-8000-000000000012",
+        "gateway_id": "parser-01",
+        "adapter_id": "manage_db",
+        "occurred_at": "2026-10-13T00:00:01Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "business_event": "data.parse.accepted"
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "parse-started-01",
+        "message_type": "node.started",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000022",
+        "command_id": "00000000-0000-4000-8000-000000000012",
+        "gateway_id": "parser-01",
+        "adapter_id": "manage_db",
+        "occurred_at": "2026-10-13T00:00:02Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "business_event": "data.parse.started"
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "parse-completed-01",
+        "message_type": "node.completed",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000022",
+        "command_id": "00000000-0000-4000-8000-000000000012",
+        "gateway_id": "parser-01",
+        "adapter_id": "manage_db",
+        "occurred_at": "2026-10-13T00:00:03Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "business_event": "data.parse.completed",
+          "outputs": {
+            "result": {
+              "xrd_phase": "simulated-bcc"
+            }
+          }
+        }
+      },
+      {
+        "schema_version": 1,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "workflow_version_id": "00000000-0000-4000-8000-000000000002",
+        "attempt": 1,
+        "fencing_generation": null,
+        "message_id": "parse-failed-01",
+        "message_type": "node.failed",
+        "node_id": "parse",
+        "node_run_id": "00000000-0000-4000-8000-000000000022",
+        "command_id": "00000000-0000-4000-8000-000000000012",
+        "gateway_id": "parser-01",
+        "adapter_id": "manage_db",
+        "occurred_at": "2026-10-13T00:00:04Z",
+        "expires_at": null,
+        "payload": {
+          "messaging_version": 2,
+          "operation": "data.parse",
+          "business_event": "data.parse.failed",
+          "error": "example failure; alternative to completion"
+        }
+      }
+    ]
+  }
+]

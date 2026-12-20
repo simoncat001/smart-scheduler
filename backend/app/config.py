@@ -53,11 +53,25 @@ class KafkaSettings:
     sasl_username: str | None = field(default=None, repr=False)
     sasl_password: str | None = field(default=None, repr=False)
     ssl_ca_location: str | None = None
+    auto_create_topics: bool = False
+    topic_partitions: int = 1
+    topic_replication_factor: int = 1
+    admin_timeout_seconds: int = 5
+    reconcile_interval_seconds: int = 10
+    reconnect_interval_seconds: int = 5
 
     def __post_init__(self):
         from app.workflows.engine import validate_topic_prefix
 
         validate_topic_prefix(self.topic_prefix)
+        for name, lower, upper in (
+            ("topic_partitions", 1, 128), ("topic_replication_factor", 1, 10),
+            ("admin_timeout_seconds", 1, 30), ("reconcile_interval_seconds", 1, 300),
+            ("reconnect_interval_seconds", 1, 300),
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or not lower <= value <= upper:
+                raise ValueError(f"invalid Kafka {name}")
         if not self.bootstrap_servers or len(self.bootstrap_servers) > 1024:
             raise ValueError("invalid Kafka bootstrap servers")
         if not self.group_id or len(self.group_id) > 128:
@@ -91,47 +105,49 @@ def _kafka_settings() -> KafkaSettings:
         sasl_username=os.getenv(prefix + "SASL_USERNAME"),
         sasl_password=os.getenv(prefix + "SASL_PASSWORD"),
         ssl_ca_location=os.getenv(prefix + "SSL_CA_LOCATION"),
+        auto_create_topics=_as_bool(os.getenv(prefix + "AUTO_CREATE_TOPICS"), False),
+        topic_partitions=int(os.getenv(prefix + "TOPIC_PARTITIONS", "1")),
+        topic_replication_factor=int(os.getenv(prefix + "TOPIC_REPLICATION_FACTOR", "1")),
+        admin_timeout_seconds=int(os.getenv(prefix + "ADMIN_TIMEOUT_SECONDS", "5")),
+        reconcile_interval_seconds=int(os.getenv(prefix + "RECONCILE_INTERVAL_SECONDS", "10")),
+        reconnect_interval_seconds=int(os.getenv(prefix + "RECONNECT_INTERVAL_SECONDS", "5")),
     )
 
 
 @dataclass(slots=True)
 class Settings:
-    database_url: str = DEFAULT_DATABASE_URL
+    database_url: str = field(default=DEFAULT_DATABASE_URL, repr=False)
     scheduler_poll_interval_seconds: int = 2
     scheduler_enabled: bool = True
     scheduler_mode: str = "inline"
     auto_create_schema: bool = True
     kafka: KafkaSettings = field(default_factory=KafkaSettings)
-    mat_model_auto_dispatch_delay_seconds: int = 3600
-    mat_model_online_refresh_enabled: bool = False
-    mat_model_manage_db_sync_enabled: bool = True
-    mat_model_manage_db_sync_data_category: str | None = "development"
-    mat_model_manage_db_sync_template_type: str | None = "source"
-    mat_model_manage_db_sync_page_size: int = 100
-    mat_model_manage_db_sync_max_records: int = 500
+    messaging_enabled: bool = False
     manage_db_base_url: str | None = None
     manage_db_username: str | None = None
     manage_db_password: str | None = None
     manage_db_timeout_seconds: int = 15
     xrd_data_dir: str = _default_path("四元数据")
-    mat_model_config_path: str = _default_path(
-        "model_assets", "mat_model", "config", "ti_zr_nb_v_combined_bcc.json"
-    )
-    mat_model_output_dir: str = _default_path(
-        "model_assets", "mat_model", "outputs", "ti_zr_nb_v_combined_bcc"
-    )
-    mat_model_round_result_dir: str = _default_path(
-        "runtime", "mat_model_round_results"
-    )
+    assistant_base_url: str = ""
+    assistant_model: str = ""
+    assistant_api_key: str | None = field(default=None, repr=False)
+    assistant_database_url: str | None = field(default=None, repr=False)
+    assistant_settings_path: str | None = None
 
     def __post_init__(self):
         if self.scheduler_mode not in {"inline", "external"}:
             raise ValueError("scheduler mode must be inline or external")
 
 
-def get_settings() -> Settings:
-    return Settings(
+def get_settings(*, use_configured_postgres: bool = True) -> Settings:
+    settings = Settings(
+        assistant_base_url=os.getenv("SMART_CHEDULER_ASSISTANT_BASE_URL", "").strip(),
+        assistant_model=os.getenv("SMART_CHEDULER_ASSISTANT_MODEL", "").strip(),
+        assistant_api_key=os.getenv("SMART_CHEDULER_ASSISTANT_API_KEY"),
+        assistant_database_url=os.getenv("SMART_CHEDULER_ASSISTANT_DATABASE_URL"),
+        assistant_settings_path=os.getenv("SMART_CHEDULER_ASSISTANT_SETTINGS_PATH", _default_path("runtime", "assistant-settings.json")),
         kafka=_kafka_settings(),
+        messaging_enabled=_as_bool(os.getenv("SMART_CHEDULER_MESSAGING_ENABLED"), False),
         scheduler_mode=os.getenv("SMART_CHEDULER_SCHEDULER_MODE", "inline"),
         database_url=os.getenv("SMART_CHEDULER_DATABASE_URL", DEFAULT_DATABASE_URL),
         scheduler_poll_interval_seconds=int(
@@ -143,29 +159,6 @@ def get_settings() -> Settings:
         auto_create_schema=_as_bool(
             os.getenv("SMART_CHEDULER_AUTO_CREATE_SCHEMA"), True
         ),
-        mat_model_auto_dispatch_delay_seconds=int(
-            os.getenv("SMART_CHEDULER_MAT_MODEL_AUTO_DISPATCH_DELAY_SECONDS", "3600")
-        ),
-        mat_model_online_refresh_enabled=_as_bool(
-            os.getenv("SMART_CHEDULER_MAT_MODEL_ONLINE_REFRESH_ENABLED"), False
-        ),
-        mat_model_manage_db_sync_enabled=_as_bool(
-            os.getenv("SMART_CHEDULER_MAT_MODEL_MANAGE_DB_SYNC_ENABLED"), True
-        ),
-        mat_model_manage_db_sync_data_category=os.getenv(
-            "SMART_CHEDULER_MAT_MODEL_MANAGE_DB_SYNC_DATA_CATEGORY",
-            "development",
-        ),
-        mat_model_manage_db_sync_template_type=os.getenv(
-            "SMART_CHEDULER_MAT_MODEL_MANAGE_DB_SYNC_TEMPLATE_TYPE",
-            "source",
-        ),
-        mat_model_manage_db_sync_page_size=int(
-            os.getenv("SMART_CHEDULER_MAT_MODEL_MANAGE_DB_SYNC_PAGE_SIZE", "100")
-        ),
-        mat_model_manage_db_sync_max_records=int(
-            os.getenv("SMART_CHEDULER_MAT_MODEL_MANAGE_DB_SYNC_MAX_RECORDS", "500")
-        ),
         manage_db_base_url=os.getenv("SMART_CHEDULER_MANAGE_DB_BASE_URL"),
         manage_db_username=os.getenv("SMART_CHEDULER_MANAGE_DB_USERNAME"),
         manage_db_password=os.getenv("SMART_CHEDULER_MANAGE_DB_PASSWORD"),
@@ -173,20 +166,12 @@ def get_settings() -> Settings:
             os.getenv("SMART_CHEDULER_MANAGE_DB_TIMEOUT_SECONDS", "15")
         ),
         xrd_data_dir=os.getenv("SMART_CHEDULER_XRD_DATA_DIR", _default_path("四元数据")),
-        mat_model_config_path=os.getenv(
-            "SMART_CHEDULER_MAT_MODEL_CONFIG_PATH",
-            _default_path(
-                "model_assets", "mat_model", "config", "ti_zr_nb_v_combined_bcc.json"
-            ),
-        ),
-        mat_model_output_dir=os.getenv(
-            "SMART_CHEDULER_MAT_MODEL_OUTPUT_DIR",
-            _default_path(
-                "model_assets", "mat_model", "outputs", "ti_zr_nb_v_combined_bcc"
-            ),
-        ),
-        mat_model_round_result_dir=os.getenv(
-            "SMART_CHEDULER_MAT_MODEL_ROUND_RESULT_DIR",
-            _default_path("runtime", "mat_model_round_results"),
-        ),
     )
+    if use_configured_postgres and _as_bool(os.getenv("SMART_CHEDULER_USE_CONFIGURED_POSTGRES"), False):
+        from app.workflows.assistant_settings import effective_assistant_settings
+
+        target = effective_assistant_settings(settings).database_url
+        if not target or not target.startswith(("postgresql://", "postgresql+psycopg://", "postgres://")):
+            raise ValueError("启用 PostgreSQL 主库前，请先在配置页保存目标数据库连接。")
+        settings.database_url = target
+    return settings

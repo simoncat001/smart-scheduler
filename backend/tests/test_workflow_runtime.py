@@ -1,17 +1,16 @@
-from copy import deepcopy
 from datetime import timedelta
 import importlib
-import json
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
 
 from app.database import Database
 from app.services.exceptions import ConflictError
-from app.workflows.models import NodeAttempt, NodeRun, ResourceReservation, WorkflowRun
+from app.workflows.models import NodeAttempt, ResourceReservation, WorkflowRun
 from app.workflows.schemas import EventDisposition, WorkflowGraph
-from workflow_fixtures import NOW, command_for, event_for, make_execution, node_run, outboxes
+from workflow_fixtures import NOW, command_for, event_for, make_execution, material_graph, node_run, outboxes, retire_parser_in_version
 
 
 @pytest.fixture()
@@ -57,10 +56,10 @@ def test_preparation_result_releases_all_three_parallel_nodes(session):
         assert command.payload["inputs"] == {"sample": {"sample_id": "sample-a"}}
         assert command.payload["node_type"] == "data_upload"
     assert len(outboxes(session)) == 4
-    assert node_run(session, run.execution_id, "model_inference").attempt == 0
+    assert node_run(session, run.execution_id, "parse").attempt == 0
 
 
-def test_all_three_valid_results_create_exactly_one_pinned_mat_command(session):
+def test_all_three_valid_results_create_exactly_one_parser_command(session):
     engine, run = start(session)
     complete_preparation(session, engine, run)
     for node_id in ("xrd", "eds", "nanoindentation"):
@@ -68,15 +67,63 @@ def test_all_three_valid_results_create_exactly_one_pinned_mat_command(session):
         assert engine.apply_event(event, NOW) == EventDisposition.APPLIED
         assert engine.apply_event(event, NOW) == EventDisposition.IGNORED_STALE
     assert len(outboxes(session)) == 5
-    command = command_for(session, run.execution_id, "model_inference")
-    assert command.payload["config"]["model_version"] == "test-version-1"
-    assert command.payload["inputs"] == {name: {"owner": name} for name in ("xrd", "eds", "nanoindentation")}
+    command = command_for(session, run.execution_id, "parse")
+    assert command.gateway_id == "parser-worker"
+    assert command.payload["inputs"] == {"package": {"owner": "xrd"}}
     assert node_run(session, run.execution_id, "gate").status == "completed"
     engine.advance(run.execution_id, NOW)
     assert len(outboxes(session)) == 5
-    engine.apply_event(event_for(session, run.execution_id, "model_inference",
-                                 {"candidate": {"value": 13}}), NOW)
+    engine.apply_event(event_for(session, run.execution_id, "parse",
+                                 {"result": {"value": 13}}), NOW)
     assert run.status == "completed"
+
+
+def test_inflight_legacy_run_stops_before_dispatching_retired_node(session):
+    from app.workflows.models import WorkflowVersion
+
+    engine, run = start(session)
+    retire_parser_in_version(session, session.get(WorkflowVersion, run.workflow_version_id))
+    complete_preparation(session, engine, run)
+    for node_id in ("xrd", "eds", "nanoindentation"):
+        result = event_for(session, run.execution_id, node_id, {"result": {"owner": node_id}})
+        assert engine.apply_event(result, NOW) == EventDisposition.APPLIED
+    retired = node_run(session, run.execution_id, "parse")
+    assert retired.status == run.status == "needs_attention"
+    assert retired.attempt == 0
+    assert len(outboxes(session)) == 4
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_pending_legacy_model_command_and_result_cannot_run(session, version):
+    from app.workflows.messaging import OutboxPublisher
+    from app.workflows.models import WorkflowVersion
+    from app.workflows.topics import required_topics
+
+    data = material_graph().model_dump(mode="json", by_alias=True)
+    data.update(nodes=[dict(data["nodes"][-1], inputs={})], edges=[], positions={}, messaging_version=version)
+    engine, run = start(session, WorkflowGraph.model_validate(data))
+    result = event_for(session, run.execution_id, "parse", {"result": {"obsolete": True}}, adapter_id="kafka_gateway")
+    command = command_for(session, run.execution_id, "parse")
+    retire_parser_in_version(session, session.get(WorkflowVersion, run.workflow_version_id))
+    attempt = session.scalar(select(NodeAttempt).where(NodeAttempt.command_id == command.command_id))
+    payload = {**command.payload, "node_type": "model_inference"}
+    if version == 2:
+        payload["operation"] = "model.predict"
+    attempt.command_json = command.model_copy(update={"adapter_id": "kafka_gateway", "payload": payload}).model_dump_json()
+    row, = outboxes(session)
+    row.envelope_json = attempt.command_json
+    if version == 1:
+        row.topic = "scheduler.model.commands"
+    session.commit()
+
+    assert row.topic not in required_topics(session, "scheduler")
+    publisher = OutboxPublisher(sessionmaker(bind=session.bind), None, clock=lambda: NOW, topic_prefix="scheduler")
+    assert publisher.publish_batch(NOW) == 0
+    session.refresh(row)
+    assert row.status == "expired"
+    assert engine.apply_event(result, NOW) == EventDisposition.IGNORED_STALE
+    assert engine.expire(NOW) == 1
+    assert node_run(session, run.execution_id, "parse").status == run.status == "needs_attention"
 
 
 @pytest.mark.parametrize("outputs", [{}, {"sample": {}}, {"sample": "invalid"},
@@ -160,7 +207,7 @@ def test_failed_parallel_node_stops_downstream_but_preserves_sibling_results(ses
         assert engine.apply_event(event_for(session, run.execution_id, node_id, {"result": {"ok": 1}}), NOW) == EventDisposition.APPLIED
     assert run.status == "failed"
     assert node_run(session, run.execution_id, "eds").status == "completed"
-    assert node_run(session, run.execution_id, "model_inference").attempt == 0
+    assert node_run(session, run.execution_id, "parse").attempt == 0
 
 
 def test_same_type_nodes_do_not_share_attempts_or_results(session):
@@ -205,7 +252,7 @@ def test_runtime_projection_exposes_current_instance_states_only(session):
     view = projection.workflow_runtime_read(session, run.execution_id)
     assert view["workflow_version_id"] == run.workflow_version_id
     assert len(view["nodes"]) == 6
-    assert next(node for node in view["nodes"] if node["node_id"] == "model_inference")["status"] == "waiting_dependencies"
+    assert next(node for node in view["nodes"] if node["node_id"] == "parse")["status"] == "waiting_dependencies"
 
 
 def test_run_creation_and_commands_rollback_together(session):
@@ -243,7 +290,7 @@ def test_failed_run_still_expires_active_siblings_without_reopening_downstream(s
     assert engine.expire(NOW + timedelta(hours=2)) == 2
     assert node_run(session, run.execution_id, "eds").status == "needs_attention"
     assert run.status == "failed"
-    assert node_run(session, run.execution_id, "model_inference").attempt == 0
+    assert node_run(session, run.execution_id, "parse").attempt == 0
     assert engine.apply_event(event_for(session, run.execution_id, "eds", {"result": {"ok": 1}}),
                               NOW + timedelta(hours=2)) == EventDisposition.APPLIED
     assert run.status == "failed"

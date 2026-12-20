@@ -1,5 +1,8 @@
+import asyncio
+from contextlib import contextmanager
 from datetime import timedelta
 import json
+from threading import get_ident
 
 from fastapi.testclient import TestClient
 import pytest
@@ -9,7 +12,7 @@ from sqlalchemy import event
 from app.config import KafkaSettings, Settings
 from app.database import Database
 from app.main import create_app
-from app.models import (CampaignRound, Execution, ExecutionFeedbackSnapshot,
+from app.models import (CampaignRound, DataPackage, Execution, ExecutionFeedbackSnapshot,
                         ExecutionInstrumentState, FeedbackEvent, ModelInferenceRun,
                         Schedule, utcnow)
 from app.schemas import DataPackageCreate, FeedbackCreate, InstrumentUploadCreate, ScheduleCreate
@@ -17,15 +20,13 @@ from app.services.acquisition import InstrumentUploadService
 from app.services.closed_loop import ClosedLoopService
 from app.services.exceptions import ConflictError
 from app.services.feedback import FeedbackService
-from app.services.model_inference import ModelInferenceService
-from app.services.recommendations import RecommendationService
-from app.services.scheduler import SchedulerService
+from app.services.scheduler import BackgroundSchedulerLoop, SchedulerService
 from app.services.state_projection import StateProjectionService
-from app.workflows.definitions import DefinitionService
+from app.workflows.definitions import RETIRED_MODEL_NODE_ERROR, DefinitionService
 from app.workflows.engine import WorkflowEngine
-from app.workflows.models import MessageOutbox, NodeRun, WorkflowDefinition, WorkflowRun
+from app.workflows.models import NodeRun, WorkflowDefinition, WorkflowRun
 from app.workflows.schemas import WorkflowGraph
-from workflow_fixtures import NOW, command_for, event_for, material_graph, node_run, outboxes
+from workflow_fixtures import NOW, command_for, event_for, material_graph, node_run, outboxes, recorded_queries, retire_parser_in_version
 
 
 @pytest.fixture()
@@ -70,7 +71,7 @@ def complete_round(session, execution):
     engine.apply_event(event_for(session, execution.id, "magnetron_sputtering", {"sample": {"id": "a"}}), NOW)
     for code in ("xrd", "eds", "nanoindentation"):
         engine.apply_event(event_for(session, execution.id, code, {"result": {"owner": code}}), NOW)
-    return engine.apply_event(event_for(session, execution.id, "model_inference", {"candidate": {"value": 13}}), NOW)
+    return engine.apply_event(event_for(session, execution.id, "parse", {"result": {"value": 13}}), NOW)
 
 
 def test_tick_creates_owned_execution_with_pinned_round_context_and_pending_preparation(session):
@@ -86,6 +87,24 @@ def test_tick_creates_owned_execution_with_pinned_round_context_and_pending_prep
     assert schedule.feedback_deadline_at is None
     assert node_run(session, execution.id, "magnetron_sputtering").status == "queued"
     assert len(outboxes(session)) == 1
+
+
+def test_due_legacy_binding_pauses_without_blocking_supported_dispatch(session):
+    schedule, version = make_schedule(session, name="old workflow")
+    retire_parser_in_version(session, version)
+    good, _ = make_schedule(session, name="supported workflow")
+    with pytest.raises(ConflictError) as exc:
+        SchedulerService(session).manual_trigger(schedule.id, now=NOW)
+    assert str(exc.value) == RETIRED_MODEL_NODE_ERROR
+
+    run, = WorkflowEngine(session).tick_schedules(NOW)
+    assert session.get(Execution, run.execution_id).schedule_id == good.id
+    assert schedule.status == "paused"
+    assert not session.scalar(select(Execution.id).where(Execution.schedule_id == schedule.id))
+    with pytest.raises(ConflictError) as exc:
+        SchedulerService(session).resume_schedule(schedule.id, now=NOW)
+    assert str(exc.value) == RETIRED_MODEL_NODE_ERROR
+    assert schedule.status == "paused"
 
 
 def test_bound_schedules_are_independent_and_single_active_round_is_enforced(session):
@@ -145,9 +164,8 @@ def test_manual_feedback_cannot_bypass_workflow_nodes(session):
     assert execution.status == "awaiting_feedback"
 
 
-def test_completed_run_finalizes_health_campaign_and_feedback_once_without_auto_inference(session, monkeypatch):
+def test_completed_run_finalizes_health_campaign_and_feedback_once_without_auto_inference(session):
     schedule, _, execution = dispatch(session)
-    monkeypatch.setattr(FeedbackService, "_maybe_auto_dispatch_next_candidate", lambda **_: pytest.fail("legacy inference ran"))
     complete_round(session, execution)
     assert execution.status == "success"
     assert not schedule.awaiting_feedback
@@ -222,16 +240,66 @@ def test_projection_uses_nodes_not_legacy_uploaded_signals_or_dispatch_marker(se
     assert all(state.parsed_at is None for state in states)
 
 
-def test_two_same_instrument_nodes_are_not_flattened_to_one_legacy_state(session):
+def repeated_xrd_graph():
     data = material_graph().model_dump(mode="json", by_alias=True)
     second = dict(data["nodes"][1], id="xrd_b")
     data["nodes"].append(second)
     data["edges"].append({"source": "magnetron_sputtering", "target": "xrd_b", "source_port": "sample", "target_port": "sample"})
-    schedule, _ = make_schedule(session, graph=WorkflowGraph.model_validate(data))
+    return WorkflowGraph.model_validate(data)
+
+
+def test_two_same_instrument_nodes_are_not_flattened_to_one_legacy_state(session):
+    schedule, _ = make_schedule(session, graph=repeated_xrd_graph())
     execution = SchedulerService(session).manual_trigger(schedule.id, now=NOW)
     assert not session.scalar(select(ExecutionInstrumentState).where(
         ExecutionInstrumentState.execution_id == execution.id, ExecutionInstrumentState.instrument_code == "xrd"))
     assert len(list(session.scalars(select(NodeRun).where(NodeRun.run_id == execution.id)))) == 7
+
+
+def test_execution_reads_batch_mixed_workflows_and_ignore_stale_instruments(session):
+    from app.main import _execution_reads
+    from app.workflows.models import NodeAttempt
+    from app.workflows.projection import workflow_runtime_read
+
+    legacy, _ = make_schedule(session, bind=False, name="Legacy")
+    old = SchedulerService(session).manual_trigger(legacy.id, now=NOW)
+    first, _ = make_schedule(session, name="First")
+    owned = SchedulerService(session).manual_trigger(first.id, now=NOW)
+    second, _ = make_schedule(session, name="Second", graph=repeated_xrd_graph())
+    repeated = SchedulerService(session).manual_trigger(second.id, now=NOW)
+    session.add_all([
+        ExecutionInstrumentState(execution_id=old.id, instrument_code="legacy_only"),
+        ExecutionInstrumentState(execution_id=owned.id, instrument_code="unknown"),
+        ExecutionInstrumentState(execution_id=repeated.id, instrument_code="xrd"),
+    ])
+    node = node_run(session, owned.id, "magnetron_sputtering")
+    first_attempt = session.scalar(select(NodeAttempt).where(NodeAttempt.node_run_id == node.id))
+    first_attempt.started_at = NOW
+    retry_time = NOW + timedelta(minutes=1)
+    node.attempt = 2
+    session.add(NodeAttempt(node_run_id=node.id, attempt=2, started_at=retry_time,
+                            command_json=first_attempt.command_json))
+    session.commit()
+    session.expunge_all()
+
+    with recorded_queries(session) as queries:
+        records = _execution_reads(session, [repeated, old, owned])
+
+    assert [item.id for item in records] == [repeated.id, old.id, owned.id]
+    duplicate, legacy_read, regular = records
+    assert legacy_read.workflow_runtime is None
+    assert "legacy_only" in {state.instrument_code for state in legacy_read.instrument_states}
+    assert "xrd" not in {state.instrument_code for state in duplicate.instrument_states}
+    codes = [state.instrument_code for state in regular.instrument_states]
+    assert "xrd" in codes and "unknown" not in codes and codes == sorted(codes)
+    assert regular.workflow_runtime == workflow_runtime_read(session, owned.id)
+    nodes = regular.workflow_runtime["nodes"]
+    assert [node["node_id"] for node in nodes] == sorted(node["node_id"] for node in nodes)
+    assert next(node for node in nodes if node["node_id"] == "magnetron_sputtering")["started_at"] == retry_time
+    assert next(node for node in nodes if node["node_id"] == "parse")["started_at"] is None
+    assert 0 < len(queries) <= 6
+    assert all("workflow_node_attempts.inputs_json" not in sql and
+               "workflow_node_attempts.outputs_json" not in sql for sql in queries)
 
 
 def test_reconciliation_refresh_and_backfill_cannot_replace_runtime_authority(session, monkeypatch):
@@ -245,19 +313,18 @@ def test_reconciliation_refresh_and_backfill_cannot_replace_runtime_authority(se
     assert service._reconcile_execution_feedback(execution) is False
     assert execution.feedback_observation == original
     execution.status = "awaiting_feedback"
-    monkeypatch.setattr(service, "_fetch_live_manage_db_record", lambda **_: pytest.fail("legacy fetch ran"))
+    session.add(DataPackage(
+        schedule_id=execution.schedule_id, execution_id=execution.id, task_id=execution.schedule_id,
+        run_id=execution.id, instrument_code="xrd", instrument_id="test", manage_db_record_id="test-record",
+    ))
+    session.flush()
+    monkeypatch.setattr(
+        "app.services.closed_loop.refresh_data_package_snapshot",
+        lambda *_args, **_kwargs: pytest.fail("legacy package refresh ran"),
+    )
     assert service.refresh_execution_from_manage_db(execution, now=NOW) is False
-    ModelInferenceService(session).backfill_from_history()
+    assert len(service.build_run_view(execution.id)[2]) == 1
     assert not list(session.scalars(select(ModelInferenceRun)))
-
-
-def test_legacy_inference_and_recommendation_entry_points_reject_owned_runs(session, monkeypatch):
-    schedule, _, execution = dispatch(session)
-    with pytest.raises(ConflictError, match="workflow"):
-        ModelInferenceService(session).record_started(schedule_id=schedule.id, source_execution_id=execution.id, started_at=NOW)
-    monkeypatch.setattr(RecommendationService, "_recommend_for_schedule", lambda *_: pytest.fail("legacy model ran"))
-    with pytest.raises(ConflictError, match="workflow"):
-        RecommendationService(session).recommend_for_schedule(schedule)
 
 
 def test_legacy_upload_entry_points_fail_closed_before_parsing_or_mutating_owned_runs(session):
@@ -280,6 +347,34 @@ def test_run_start_and_schedule_flags_roll_back_atomically(session, database):
         assert fresh.get(Schedule, schedule_id).awaiting_feedback is False
         assert not list(fresh.scalars(select(WorkflowRun)))
         assert not outboxes(fresh)
+
+
+def test_inline_scheduler_keeps_session_and_dispatch_off_api_thread(monkeypatch):
+    calls = []
+
+    @contextmanager
+    def session_factory():
+        calls.append(("open", get_ident()))
+        try:
+            yield object()
+        finally:
+            calls.append(("close", get_ident()))
+
+    async def run_once():
+        loop = asyncio.get_running_loop()
+        worker = BackgroundSchedulerLoop(session_factory, poll_interval_seconds=30)
+
+        def dispatch(_service):
+            calls.append(("dispatch", get_ident()))
+            loop.call_soon_threadsafe(worker.stop)
+
+        monkeypatch.setattr(SchedulerService, "dispatch_due_schedules", dispatch)
+        await asyncio.wait_for(worker.run(), timeout=3)
+
+    asyncio.run(run_once())
+    assert [name for name, _ in calls] == ["open", "dispatch", "close"]
+    threads = {thread for _, thread in calls}
+    assert len(threads) == 1 and get_ident() not in threads
 
 
 def test_external_mode_never_launches_api_scheduler_worker(tmp_path, monkeypatch):
@@ -391,18 +486,18 @@ def test_active_execution_check_survives_incorrect_awaiting_flag(session):
     assert len(list(session.scalars(select(Execution)))) == 1
 
 
-def test_later_publication_does_not_change_active_model_and_next_round_pins_new_version(session):
+def test_later_publication_preserves_active_binding_and_next_round_pins_new_version(session):
     schedule, old, execution = dispatch(session)
     definitions = DefinitionService(session)
     data = material_graph().model_dump(mode="json", by_alias=True)
-    data["nodes"][-1]["config"]["model_version"] = "test-version-2"
+    data["nodes"][-1]["executor"]["gateway_id"] = "parser-worker-v2"
     draft = session.get(WorkflowDefinition, old.definition_id)
     definitions.save(draft.id, draft.revision, WorkflowGraph.model_validate(data))
     new = definitions.publish(draft.id, draft.revision)
     with pytest.raises(ConflictError):
         definitions.bind(schedule.id, new.id)
     complete_round(session, execution)
-    assert command_for(session, execution.id, "model_inference").payload["config"]["model_version"] == "test-version-1"
+    assert command_for(session, execution.id, "parse").gateway_id == "parser-worker"
     definitions.bind(schedule.id, new.id)
     next_run = WorkflowEngine(session).tick_schedules(NOW + timedelta(days=1))[0]
     next_execution = session.get(Execution, next_run.execution_id)
@@ -453,7 +548,7 @@ def test_final_inflight_result_completes_paused_run_without_resuming_schedule(se
     for code in ("xrd", "eds", "nanoindentation"):
         engine.apply_event(event_for(session, execution.id, code, {"result": {"ok": 1}}), NOW)
     SchedulerService(session).pause_schedule(schedule.id)
-    engine.apply_event(event_for(session, execution.id, "model_inference", {"candidate": {"value": 13}}), NOW)
+    engine.apply_event(event_for(session, execution.id, "parse", {"result": {"value": 13}}), NOW)
     assert session.get(WorkflowRun, execution.id).status == "completed"
     assert execution.status == "success"
     assert not schedule.awaiting_feedback
@@ -472,7 +567,7 @@ def test_completion_feedback_and_final_event_inbox_roll_back_together(session, m
     engine.apply_event(event_for(session, execution.id, "magnetron_sputtering", {"sample": {"ok": 1}}), NOW)
     for code in ("xrd", "eds", "nanoindentation"):
         engine.apply_event(event_for(session, execution.id, code, {"result": {"ok": 1}}), NOW)
-    result = event_for(session, execution.id, "model_inference", {"candidate": {"value": 13}})
+    result = event_for(session, execution.id, "parse", {"result": {"value": 13}})
     execution_id = execution.id
     session.commit()
 
@@ -484,6 +579,6 @@ def test_completion_feedback_and_final_event_inbox_roll_back_together(session, m
         MessagingService(session).ingest(result.model_dump_json().encode(), "events", NOW)
     session.rollback()
     assert session.get(Execution, execution_id).status == "awaiting_feedback"
-    assert node_run(session, execution_id, "model_inference").status == "queued"
+    assert node_run(session, execution_id, "parse").status == "queued"
     assert not list(session.scalars(select(FeedbackEvent)))
     assert not list(session.scalars(select(MessageInbox)))

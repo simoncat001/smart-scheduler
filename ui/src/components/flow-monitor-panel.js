@@ -1,14 +1,11 @@
 import { select, zoom, zoomIdentity } from "d3";
 
-const VIEW_WIDTH = 1560;
+const VIEW_WIDTH = 1168;
 const VIEW_HEIGHT = 640;
 
 const TOKENS = {
   text: "#102433",
   muted: "#668393",
-  bg: "#ffffff",
-  panel: "#f8fcff",
-  line: "rgba(19, 82, 113, 0.14)",
   pending: "#98aeba",
   pendingFill: "#f0f6fa",
   warm: "#e85d2a",
@@ -36,17 +33,12 @@ const HEADER_THEME = {
     fill: "rgba(19, 82, 113, 0.06)",
     stroke: "#2f5567",
   },
-  inference: {
-    fill: "rgba(199, 134, 21, 0.10)",
-    stroke: TOKENS.gold,
-  },
 };
 
 const COLUMN_CENTERS = {
   start: 104,
   parallel: 576,
   gate: 1042,
-  inference: 1456,
 };
 
 const ROUTE_ANCHORS = {
@@ -55,12 +47,10 @@ const ROUTE_ANCHORS = {
 };
 
 const LAYOUT = {
-  caption: { x: 24, y: 28 },
   headers: {
     start: { x: COLUMN_CENTERS.start, y: 92, width: 150, label: "START" },
     parallel: { x: COLUMN_CENTERS.parallel, y: 92, width: 430, label: "PARALLEL CHARACTERIZATION" },
-    gate: { x: COLUMN_CENTERS.gate, y: 92, width: 204, label: "DECISION GATE" },
-    inference: { x: COLUMN_CENTERS.inference, y: 92, width: 210, label: "MAT INFERENCE" },
+    gate: { x: COLUMN_CENTERS.gate, y: 92, width: 204, label: "FEEDBACK GATE" },
   },
   nodes: {
     magnetron_sputtering: { x: COLUMN_CENTERS.start, y: 320, width: 176, height: 96 },
@@ -68,7 +58,6 @@ const LAYOUT = {
     eds: { x: COLUMN_CENTERS.parallel, y: 320, width: 176, height: 96 },
     nanoindentation: { x: COLUMN_CENTERS.parallel, y: 460, width: 176, height: 96 },
     gate: { x: COLUMN_CENTERS.gate, y: 320, width: 210, height: 132 },
-    model_inference: { x: COLUMN_CENTERS.inference, y: 320, width: 220, height: 112 },
   },
   routes: ROUTE_ANCHORS,
 };
@@ -101,19 +90,6 @@ function diamondPath(cx, cy, width, height) {
   ].join(" ");
 }
 
-function hexagonPath(cx, cy, width, height) {
-  const shoulder = width * 0.24;
-  return [
-    `M${cx - width / 2 + shoulder},${cy - height / 2}`,
-    `L${cx + width / 2 - shoulder},${cy - height / 2}`,
-    `L${cx + width / 2},${cy}`,
-    `L${cx + width / 2 - shoulder},${cy + height / 2}`,
-    `L${cx - width / 2 + shoulder},${cy + height / 2}`,
-    `L${cx - width / 2},${cy}`,
-    "Z",
-  ].join(" ");
-}
-
 function orthogonalPath(points) {
   if (!points.length) {
     return "";
@@ -125,15 +101,6 @@ function orthogonalPath(points) {
 function nodePalette(node) {
   if (node.status === "failed") {
     return { stroke: TOKENS.danger, fill: TOKENS.dangerFill, text: "#7f1d1d" };
-  }
-  if (node.code === "model_inference") {
-    if (node.status === "completed") {
-      return { stroke: TOKENS.gold, fill: TOKENS.goldFill, text: "#7c2d12" };
-    }
-    if (node.status === "current") {
-      return { stroke: TOKENS.warm, fill: TOKENS.warmFill, text: "#7c2d12" };
-    }
-    return { stroke: TOKENS.pending, fill: TOKENS.pendingFill, text: "#3a352e" };
   }
   if (node.code === "gate") {
     if (node.status === "completed") {
@@ -314,7 +281,7 @@ function edgePalette(status) {
   };
 }
 
-function buildFlowScene(monitor, scheduleName, batchLabel) {
+function buildFlowScene(monitor) {
   if (!monitor) {
     return null;
   }
@@ -325,23 +292,16 @@ function buildFlowScene(monitor, scheduleName, batchLabel) {
   const xrd = nodeMap.xrd;
   const eds = nodeMap.eds;
   const nano = nodeMap.nanoindentation;
-  const inference = nodeMap.model_inference;
-  const gateStatus =
-    monitor.gateStatus === "triggered"
-      ? "completed"
-      : monitor.gateStatus === "open"
-        ? "current"
-        : "pending";
   const gateNode = {
     code: "gate",
-    short: "表征实验未完成",
-    title: "表征实验未完成",
-    status: gateStatus,
+    short: monitor.gateLabel,
+    title: "表征反馈门控",
+    status: monitor.gateStatus === "open" ? "completed" : "pending",
     stateLabel: "",
     detail: monitor.gateLabel,
   };
 
-  const nodes = [prep, xrd, eds, nano, gateNode, inference]
+  const nodes = [prep, xrd, eds, nano, gateNode]
     .filter(Boolean)
     .map((node) => ({
       ...node,
@@ -351,9 +311,7 @@ function buildFlowScene(monitor, scheduleName, batchLabel) {
           ? "roundRect"
           : node.code === "gate"
             ? "diamond"
-            : node.code === "model_inference"
-              ? "hexagon"
-              : "rect",
+            : "rect",
     }));
 
   const startRight = LAYOUT.nodes.magnetron_sputtering.x + LAYOUT.nodes.magnetron_sputtering.width / 2;
@@ -364,8 +322,6 @@ function buildFlowScene(monitor, scheduleName, batchLabel) {
   const edsRight = LAYOUT.nodes.eds.x + LAYOUT.nodes.eds.width / 2;
   const nanoRight = LAYOUT.nodes.nanoindentation.x + LAYOUT.nodes.nanoindentation.width / 2;
   const gateLeft = LAYOUT.nodes.gate.x - LAYOUT.nodes.gate.width / 2;
-  const gateRight = LAYOUT.nodes.gate.x + LAYOUT.nodes.gate.width / 2;
-  const modelLeft = LAYOUT.nodes.model_inference.x - LAYOUT.nodes.model_inference.width / 2;
   const startBusX = LAYOUT.routes.startBusX;
   const mergeBusX = LAYOUT.routes.mergeBusX;
 
@@ -400,8 +356,8 @@ function buildFlowScene(monitor, scheduleName, batchLabel) {
       ]),
     },
     {
-      key: "xrd-inference",
-      status: linkState["xrd-inference"] || "pending",
+      key: "xrd-gate",
+      status: linkState["xrd-gate"] || "pending",
       d: orthogonalPath([
         [xrdRight, LAYOUT.nodes.xrd.y],
         [mergeBusX, LAYOUT.nodes.xrd.y],
@@ -410,8 +366,8 @@ function buildFlowScene(monitor, scheduleName, batchLabel) {
       ]),
     },
     {
-      key: "eds-inference",
-      status: linkState["eds-inference"] || "pending",
+      key: "eds-gate",
+      status: linkState["eds-gate"] || "pending",
       d: orthogonalPath([
         [edsRight, LAYOUT.nodes.eds.y],
         [mergeBusX, LAYOUT.nodes.eds.y],
@@ -419,8 +375,8 @@ function buildFlowScene(monitor, scheduleName, batchLabel) {
       ]),
     },
     {
-      key: "nano-inference",
-      status: linkState["nano-inference"] || "pending",
+      key: "nano-gate",
+      status: linkState["nano-gate"] || "pending",
       d: orthogonalPath([
         [nanoRight, LAYOUT.nodes.nanoindentation.y],
         [mergeBusX, LAYOUT.nodes.nanoindentation.y],
@@ -428,28 +384,13 @@ function buildFlowScene(monitor, scheduleName, batchLabel) {
         [gateLeft, LAYOUT.nodes.gate.y],
       ]),
     },
-    {
-      key: "gate-model",
-      status:
-        monitor.gateStatus === "triggered"
-          ? "completed"
-          : monitor.gateStatus === "open"
-            ? "current"
-            : "pending",
-      d: orthogonalPath([
-        [gateRight, LAYOUT.nodes.gate.y],
-        [modelLeft, LAYOUT.nodes.model_inference.y],
-      ]),
-    },
   ];
 
   return {
-    caption: `${scheduleName} · ${batchLabel}`,
     headers: [
       { ...LAYOUT.headers.start, ...HEADER_THEME.start },
       { ...LAYOUT.headers.parallel, ...HEADER_THEME.parallel },
       { ...LAYOUT.headers.gate, ...HEADER_THEME.gate },
-      { ...LAYOUT.headers.inference, ...HEADER_THEME.inference },
     ],
     nodes,
     edges,
@@ -476,11 +417,6 @@ export default {
       type: String,
       default: "640px",
     },
-    initialAlign: {
-      type: String,
-      default: "center",
-      validator: (value) => ["center", "left"].includes(value),
-    },
   },
 
   data() {
@@ -489,7 +425,6 @@ export default {
       renderFrame: 0,
       zoomBehavior: null,
       svg: null,
-      stage: null,
       currentTransform: null,
     };
   },
@@ -501,16 +436,7 @@ export default {
         this.scheduleRender();
       },
     },
-    scheduleName() {
-      this.scheduleRender();
-    },
-    batchLabel() {
-      this.scheduleRender();
-    },
     height() {
-      this.scheduleRender();
-    },
-    initialAlign() {
       this.scheduleRender();
     },
   },
@@ -565,8 +491,8 @@ export default {
 
     initialTransform(width, height) {
       const pad = 4;
-      const scale = Math.max(0.56, Math.min((width - pad * 2) / VIEW_WIDTH, (height - pad * 2) / VIEW_HEIGHT));
-      const tx = this.initialAlign === "left" ? pad : (width - VIEW_WIDTH * scale) / 2;
+      const scale = Math.min((width - pad * 2) / VIEW_WIDTH, (height - pad * 2) / VIEW_HEIGHT);
+      const tx = (width - VIEW_WIDTH * scale) / 2;
       const ty = (height - VIEW_HEIGHT * scale) / 2;
       return zoomIdentity.translate(tx, ty).scale(scale);
     },
@@ -614,7 +540,7 @@ export default {
         return;
       }
 
-      const scene = buildFlowScene(this.monitor, this.scheduleName, this.batchLabel);
+      const scene = buildFlowScene(this.monitor);
       const host = select(this.$refs.host);
       host.selectAll("*").remove();
 
@@ -627,7 +553,6 @@ export default {
 
       if (!scene) {
         this.svg = svg;
-        this.stage = null;
         this.zoomBehavior = null;
         this.currentTransform = null;
         this.renderEmptyState(svg, width, height);
@@ -704,15 +629,6 @@ export default {
       }
 
       const stage = svg.append("g").attr("class", "flow-graph-stage");
-
-      stage
-        .append("text")
-        .attr("x", LAYOUT.caption.x)
-        .attr("y", LAYOUT.caption.y)
-        .attr("fill", TOKENS.muted)
-        .attr("font-size", 20)
-        .attr("font-weight", 700)
-        .text(scene.caption);
 
       const headers = stage.append("g").attr("class", "flow-graph-headers");
       headers
@@ -815,8 +731,6 @@ export default {
             d = roundedRectPath(0, 0, node.width, node.height, 22);
           } else if (node.shape === "diamond") {
             d = diamondPath(0, 0, node.width, node.height);
-          } else if (node.shape === "hexagon") {
-            d = hexagonPath(0, 0, node.width, node.height);
           } else {
             d = roundedRectPath(0, 0, node.width, node.height, 4);
           }
@@ -826,7 +740,7 @@ export default {
             .attr("d", d)
             .attr("fill", "none")
             .attr("stroke", palette.stroke)
-            .attr("stroke-width", (node.code === "model_inference" ? 2.6 : 2.2) + lighting.glowSpread)
+            .attr("stroke-width", 2.2 + lighting.glowSpread)
             .attr("opacity", lighting.glowOpacity)
             .attr("filter", "url(#flow-node-glow)")
             .attr("stroke-linejoin", "round")
@@ -837,14 +751,14 @@ export default {
             .attr("d", d)
             .attr("fill", palette.fill)
             .attr("stroke", palette.stroke)
-            .attr("stroke-width", node.code === "model_inference" ? 3.2 : 2.8);
+            .attr("stroke-width", 2.8);
 
           group
             .append("path")
             .attr("d", d)
             .attr("fill", "none")
             .attr("stroke", "rgba(29, 26, 22, 0.12)")
-            .attr("stroke-width", node.code === "model_inference" ? 1.6 : 1.4)
+            .attr("stroke-width", 1.4)
             .attr("opacity", lighting.highlightOpacity)
             .attr("stroke-linejoin", "round")
             .attr("stroke-linecap", "round");
@@ -864,7 +778,7 @@ export default {
             .append("tspan")
             .attr("x", 0)
             .attr("y", hasState ? -7 : 7)
-            .attr("font-size", node.code === "model_inference" ? 28 : 25)
+            .attr("font-size", 25)
             .attr("font-weight", 800)
             .text(node.short);
 
@@ -873,31 +787,32 @@ export default {
               .append("tspan")
               .attr("x", 0)
               .attr("dy", 34)
-              .attr("font-size", node.code === "model_inference" ? 18 : 18)
+              .attr("font-size", 18)
               .attr("font-weight", 800)
               .attr("fill-opacity", 0.92)
               .text(node.stateLabel);
           }
         });
 
+      const initial = this.initialTransform(width, height);
       this.zoomBehavior = zoom()
-        .scaleExtent([0.62, 2.4])
+        .scaleExtent([Math.min(0.62, initial.k), 2.4])
         .on("zoom", (event) => {
           stage.attr("transform", event.transform);
           this.currentTransform = event.transform;
         });
 
       svg.call(this.zoomBehavior).on("dblclick.zoom", null);
-      const transform = this.currentTransform || this.initialTransform(width, height);
+      const transform = this.currentTransform || initial;
       svg.call(this.zoomBehavior.transform, transform);
 
       this.svg = svg;
-      this.stage = stage;
     },
   },
 
   template: `
     <div class="flow-graph-root" :style="{ height }">
+      <div v-if="monitor" class="wf-runtime-caption flow-graph-caption">{{ scheduleName }} · {{ batchLabel }}</div>
       <div class="flow-graph-toolbar">
         <button class="flow-graph-tool" type="button" @click="zoomBy(1.18)">+</button>
         <button class="flow-graph-tool" type="button" @click="zoomBy(1 / 1.18)">-</button>

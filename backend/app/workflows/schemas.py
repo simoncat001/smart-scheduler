@@ -7,13 +7,24 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
-    BaseModel, ConfigDict, Field, JsonValue, StringConstraints,
+    AfterValidator, BaseModel, ConfigDict, Field, JsonValue, StringConstraints,
     field_validator, model_validator,
 )
 
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
 Schema = dict[str, JsonValue] | bool
+
+
+def bounded_runtime_params(value):
+    if len(json.dumps(value, allow_nan=False).encode("utf-8")) > 65_536:
+        raise ValueError("runtime parameters exceed 64 KB per node")
+    return value
+
+
+ParameterName = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"\S")]
+RuntimeParams = Annotated[dict[ParameterName, JsonValue], Field(max_length=128), AfterValidator(bounded_runtime_params)]
+NodeRuntimeParams = Annotated[dict[Identifier, RuntimeParams], Field(max_length=256)]
 
 
 class StrictModel(BaseModel):
@@ -50,8 +61,10 @@ class NodeDefinition(StrictModel):
     id: Identifier
     type: Identifier
     type_version: int = Field(default=1, ge=1)
+    completion_policy: Literal["collection"] | None = None
     label: str = Field(min_length=1, max_length=120)
     config: dict[str, JsonValue] = Field(default_factory=dict)
+    runtime_params: RuntimeParams = Field(default_factory=dict)
     inputs: dict[Identifier, PortDefinition] = Field(default_factory=dict)
     outputs: dict[Identifier, PortDefinition] = Field(default_factory=dict)
     input_values: dict[Identifier, JsonValue] = Field(default_factory=dict)
@@ -81,10 +94,19 @@ class Position(StrictModel):
 
 class WorkflowGraph(StrictModel):
     schema_version: Literal[1] = 1
+    messaging_version: Literal[1, 2] = 1
     nodes: list[NodeDefinition] = Field(min_length=1, max_length=256)
     edges: list[EdgeDefinition] = Field(default_factory=list, max_length=1024)
     positions: dict[Identifier, Position] = Field(default_factory=dict)
+    # Stored workflow versions can still contain the retired model decision reference.
     decision_node_id: Identifier | None = None
+
+    @field_validator("messaging_version", mode="before")
+    @classmethod
+    def strict_messaging_version(cls, value):
+        from app.workflows.protocol import messaging_version
+
+        return messaging_version(value)
 
     @model_validator(mode="after")
     def bounded_json(self):
@@ -92,6 +114,12 @@ class WorkflowGraph(StrictModel):
         if len(encoded.encode("utf-8")) > 1_000_000:
             raise ValueError("workflow exceeds the 1 MB definition limit")
         return self
+
+
+class DraftGraph(WorkflowGraph):
+    """The editor can save a canvas before it contains any nodes."""
+
+    nodes: list[NodeDefinition] = Field(max_length=256)
 
 
 class EventDisposition(StrEnum):
@@ -103,7 +131,7 @@ class EventDisposition(StrEnum):
 
 MessageType = Literal[
     "command.execute", "command.cancel", "command.query",
-    "node.accepted", "node.started", "node.progress", "node.completed",
+    "node.accepted", "node.started", "node.collecting", "node.progress", "node.completed",
     "node.failed", "node.cancelled", "node.needs_attention",
 ]
 

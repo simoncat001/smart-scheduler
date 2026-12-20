@@ -1,12 +1,19 @@
-import { cloneJson, normalizeWorkflowGraph } from "./workflow-graph.js";
+import { cloneJson, normalizeWorkflowGraph, RETIRED_MODEL_NODE_TYPE } from "./workflow-graph.js";
 
-export function workflowStateLabel(status, type) {
-  if (["waiting_dependencies", "queued", "accepted"].includes(status)) {
-    if (type === "data_upload") return "待上传";
-    if (type === "model_inference") return "待预测开始";
+export function workflowStateLabel(status, type, messagingVersion = 1, completionPolicy = null) {
+  if (status === "waiting_resource") return "等待设备";
+  if (status === "retry_wait") return "等待解析重试";
+  if (type === "inference_analysis" && status === "running") return "推理分析中";
+  if (completionPolicy === "collection") {
+    if (status === "collecting") return "数据采集中";
+    if (["queued", "waiting_dependencies"].includes(status)) return type === "instrument_task" ? "待实验开始" : "待解析开始";
+    if (status === "running") return type === "instrument_task" ? "实验进行中" : "数据解析中";
   }
-  if (status === "running" && type === "model_inference") return "预测中";
-  if (status === "completed" && type === "model_inference") return "预测完成";
+  if (messagingVersion === 2 && status === "running") {
+    const label = { instrument_task: "实验开始", data_collect: "数据采集开始", data_parse: "数据解析开始" }[type];
+    if (label) return label;
+  }
+  if (type === "data_upload" && ["waiting_dependencies", "queued", "accepted"].includes(status)) return "待上传";
   return {
     waiting_dependencies: "等待依赖", queued: "已排队", accepted: "已接收", running: "进行中",
     completed: "已完成", failed: "失败", cancelled: "已取消", skipped: "已跳过",
@@ -16,12 +23,12 @@ export function workflowStateLabel(status, type) {
 }
 
 export function availableNodeOperations(node) {
-  if (!node) return [];
+  if (!node || node.type === RETIRED_MODEL_NODE_TYPE) return [];
   if (node.type === "manual_approval" && node.rawStatus === "waiting_approval") return ["approve"];
-  if (!node.definition.executor || node.attempt < 1) return [];
+  if ((!node.definition.executor && node.type !== "inference_analysis") || node.attempt < 1) return [];
   const operations = [];
-  if (node.definition.executor.kind === "compute" && node.rawStatus === "needs_attention" && node.attempt < node.definition.retry_policy.max_attempts) operations.push("retry");
-  if (["queued", "accepted", "running", "needs_attention"].includes(node.rawStatus)) operations.push("cancel");
+  if ((node.definition.executor?.kind === "compute" || node.type === "inference_analysis") && node.rawStatus === "needs_attention" && node.attempt < node.definition.retry_policy.max_attempts) operations.push("retry");
+  if (["queued", "accepted", "running", "collecting", "needs_attention"].includes(node.rawStatus)) operations.push("cancel");
   return operations;
 }
 
@@ -33,10 +40,11 @@ export function runtimeToMonitor(runtime) {
     const state = states.get(definition.id) || {};
     const rawStatus = state.status || "unknown";
     const status = rawStatus === "completed" ? "completed" : ["failed", "needs_attention"].includes(rawStatus) ? "failed"
-      : ["running", "waiting_approval", "cancel_requested"].includes(rawStatus) ? "current" : "pending";
+      : ["running", "collecting", "waiting_approval", "cancel_requested"].includes(rawStatus) ? "current" : "pending";
     return {
       code: definition.id, title: definition.label, type: definition.type, status, rawStatus,
-      statusLabel: workflowStateLabel(rawStatus, definition.type), nodeRunId: state.node_run_id,
+      statusLabel: workflowStateLabel(rawStatus, definition.type, graph.messaging_version, definition.completion_policy), nodeRunId: state.node_run_id,
+      operation: state.operation || null, businessEvent: state.business_event || null, startedAt: state.started_at || null,
       attempt: state.attempt || 0, outputs: cloneJson(state.outputs || {}), error: state.error || "",
       componentId: definition.config.component_id || definition.executor?.gateway_id || "系统节点",
       detail: state.error || "", definition,

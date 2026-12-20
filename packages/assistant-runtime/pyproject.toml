@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smart-scheduler-assistant-runtime"
+version = "0.2.0"
+description = "Reusable Hermes model and tool loop with scoped conversations and memory"
+requires-python = ">=3.11"
+readme = "README.md"
+license-files = ["src/smart_scheduler_assistant/vendor/hermes_core/LICENSE"]
+dependencies = [
+    "httpx>=0.28,<1",
+    "jsonschema>=4.23,<5",
+    "langgraph==1.2.11",
+    "langsmith>=0.3,<1",
+    "SQLAlchemy>=2.0,<3",
+    "psycopg[binary]>=3.2,<4",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["smart_scheduler_assistant", "smart_scheduler_assistant.runtime",
+            "smart_scheduler_assistant.vendor", "smart_scheduler_assistant.vendor.hermes_core",
+            "app.assistant_runtime", "app.vendor.hermes_core"]
+
+[tool.setuptools.package-data]
+"smart_scheduler_assistant" = ["*.md"]
+"smart_scheduler_assistant.vendor.hermes_core" = ["LICENSE"]

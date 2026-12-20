@@ -3,16 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
-import logging
 from typing import Any, TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
 from app.enums import ExecutionStatus
-from app.materials import measured_composition_from_observation
 from app.models import (
     Campaign,
     CampaignScheduleLink,
@@ -30,22 +27,18 @@ from app.schemas import (
     ExecutionSamplePlanRead,
     SamplePlanItemRead,
 )
+from app.services.data_packages import (
+    VALIDATED_STATUSES,
+    apply_data_package_snapshot,
+    has_manage_db_reference,
+    prepare_data_package,
+    refresh_data_package_snapshot,
+)
 from app.services.exceptions import ConflictError, NotFoundError
-from app.services.manage_db_client import ManageDbClient, ManageDbClientError, ManageDbRecord
-from app.services.manage_db_raw_parser import ManageDbRawParser
 from app.workflows.ownership import is_workflow_execution, require_legacy_execution
 
 if TYPE_CHECKING:
     from app.workflows.results import PreparedResult
-
-
-VALIDATED_STATUSES = {"validated", "accepted", "ready", "synced"}
-PARSE_REQUIRED_FIELDS = {
-    "xrd": "xrd_phase",
-    "eds": "measured_composition_at_percent",
-    "nanoindentation": "hardness_gpa",
-}
-logger = logging.getLogger(__name__)
 
 
 def _dump_json(value: Any) -> str:
@@ -67,294 +60,13 @@ def _coerce_int(value: Any) -> int | None:
         return None
 
 
-def _reference_projection(payload: DataPackageCreate) -> dict[str, Any]:
-    source_ref = payload.standard_data_ref if isinstance(payload.standard_data_ref, dict) else {}
-    projected: dict[str, Any] = {}
-    system = source_ref.get("system")
-    if isinstance(system, str) and system:
-        projected["system"] = system
-    elif payload.manage_db_record_id:
-        projected["system"] = "manage_db"
-
-    for key in ("base_url", "resource_path", "lookup_url"):
-        value = source_ref.get(key)
-        if isinstance(value, str) and value:
-            projected[key] = value
-
-    record_id = source_ref.get("record_id")
-    if isinstance(record_id, str) and record_id:
-        projected["record_id"] = record_id
-    if payload.manage_db_record_id:
-        projected["record_id"] = payload.manage_db_record_id
-        projected["manage_db_record_id"] = payload.manage_db_record_id
-    if payload.template_id:
-        projected["template_id"] = payload.template_id
-    if payload.template_version:
-        projected["template_version"] = payload.template_version
-    if payload.validation_status:
-        projected["validation_status"] = payload.validation_status
-    return projected
-
-
-def _status_projection(
-    *,
-    package_kind: str,
-    instrument_code: str,
-    note: str,
-    template_id: str | None,
-    template_version: str | None,
-    manage_db_record_id: str | None,
-    validation_status: str,
-    result_data: dict[str, Any] | None,
-    scheduler_observation: dict[str, Any] | None,
-    manage_db_record: ManageDbRecord | None = None,
-    fetched_at: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
-    scheduler_observation = dict(scheduler_observation or {})
-    metadata_summary = {
-        "mode": "reference_only",
-        "template_id": template_id,
-        "template_version": template_version,
-        "manage_db_record_id": manage_db_record_id,
-        "validation_status": validation_status,
-        "has_scheduler_observation": bool(scheduler_observation),
-    }
-    result_projection = dict(scheduler_observation or result_data or {})
-    log_projection = {
-        "mode": "reference_only",
-        "package_kind": package_kind,
-        "instrument_code": instrument_code,
-        "note": note,
-    }
-    if manage_db_record is not None:
-        metadata_summary["mode"] = "manage_db_live"
-        metadata_summary["live_fetch"] = {
-            "record_id": manage_db_record.record_id,
-            "fetched_at": fetched_at,
-            "source_url": manage_db_record.source_url,
-        }
-        if manage_db_record.payload.get("template_name"):
-            metadata_summary["template_name"] = manage_db_record.payload.get("template_name")
-        if manage_db_record.payload.get("review_status"):
-            metadata_summary["review_status"] = manage_db_record.payload.get("review_status")
-        result_projection = dict(manage_db_record.payload)
-        log_projection = {
-            "mode": "manage_db_live",
-            "package_kind": package_kind,
-            "instrument_code": instrument_code,
-            "note": note,
-            "source_url": manage_db_record.source_url,
-            "fetched_at": fetched_at,
-        }
-    return {}, metadata_summary, {}, result_projection, log_projection
-
-
-def _non_empty_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _compact_mapping(data: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in data.items()
-        if value not in (None, "", {})
-    }
-
-
-def _deep_merge_dicts(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in patch.items():
-        existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge_dicts(existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def _merge_observation_layers(*layers: dict[str, Any] | None) -> dict[str, Any]:
-    merged: dict[str, Any] = {}
-    for layer in layers:
-        if isinstance(layer, dict) and layer:
-            merged = _deep_merge_dicts(merged, layer)
-    return merged
-
-
-def _derive_scheduler_observation_from_manage_db(
-    instrument_code: str,
-    payload: dict[str, Any],
-) -> dict[str, Any]:
-    direct = payload.get("scheduler_observation")
-    if isinstance(direct, dict) and direct:
-        return dict(direct)
-
-    if instrument_code == "magnetron_sputtering":
-        return _compact_mapping(
-            {
-                "deposition_sample_id": payload.get("deposition_sample_id")
-                or payload.get("sample_id"),
-                "sputter_run_id": payload.get("sputter_run_id") or payload.get("run_id"),
-                "deposition_completed": payload.get("deposition_completed"),
-                "deposition_note": payload.get("deposition_note") or payload.get("note"),
-            }
-        )
-
-    if instrument_code == "xrd":
-        return _compact_mapping(
-            {
-                "xrd_phase": payload.get("xrd_phase"),
-                "xrd_note": payload.get("xrd_note") or payload.get("note"),
-                "xrd_pattern_file": payload.get("xrd_pattern_file"),
-                "xrd_low_angle_file": payload.get("xrd_low_angle_file"),
-                "xrd_high_angle_file": payload.get("xrd_high_angle_file"),
-                "xrd_sample_id": payload.get("xrd_sample_id") or payload.get("sample_id"),
-                "xrd_data_dir": payload.get("xrd_data_dir"),
-            }
-        )
-
-    if instrument_code == "eds":
-        measured = payload.get("measured_composition_at_percent")
-        observation = {
-            "eds_note": payload.get("eds_note") or payload.get("note"),
-        }
-        if isinstance(measured, dict) and measured:
-            observation["measured_composition_at_percent"] = measured
-        else:
-            for key in ("eds_ti_at", "eds_zr_at", "eds_nb_at", "eds_v_at"):
-                observation[key] = payload.get(key)
-        return _compact_mapping(observation)
-
-    if instrument_code == "nanoindentation":
-        return _compact_mapping(
-            {
-                "hardness_gpa": payload.get("hardness_gpa"),
-                "hardness_std_gpa": payload.get("hardness_std_gpa"),
-                "indentation_note": payload.get("indentation_note") or payload.get("note"),
-            }
-        )
-
-    return {}
-
-
-def _merge_standard_ref_with_live_record(
-    standard_ref: dict[str, Any],
-    manage_db_record: ManageDbRecord | None,
-) -> dict[str, Any]:
-    merged = dict(standard_ref)
-    if manage_db_record is None:
-        return merged
-    merged.setdefault("system", "manage_db")
-    merged["record_id"] = manage_db_record.record_id
-    merged["manage_db_record_id"] = manage_db_record.record_id
-    if manage_db_record.base_url:
-        merged.setdefault("base_url", manage_db_record.base_url)
-    merged["lookup_url"] = manage_db_record.source_url
-    return merged
-
-
-def _has_required_scheduler_observation(
-    instrument_code: str,
-    observation: dict[str, Any],
-) -> bool:
-    if not isinstance(observation, dict) or not observation:
-        return False
-    if instrument_code == "eds":
-        return measured_composition_from_observation(observation) is not None
-
-    required_field = PARSE_REQUIRED_FIELDS.get(instrument_code)
-    if not required_field:
-        return True
-    value = observation.get(required_field)
-    return value not in (None, "", {})
-
-
-def _apply_data_package_snapshot(
-    data_package: DataPackage,
-    *,
-    standard_ref: dict[str, Any],
-    scheduler_observation: dict[str, Any],
-    manage_db_record: ManageDbRecord | None,
-    fetched_at: datetime | None,
-) -> None:
-    (
-        raw_file_refs,
-        metadata_summary,
-        process_projection,
-        result_projection,
-        log_projection,
-    ) = _status_projection(
-        package_kind=data_package.package_kind,
-        instrument_code=data_package.instrument_code,
-        note=data_package.note,
-        template_id=data_package.template_id,
-        template_version=data_package.template_version,
-        manage_db_record_id=data_package.manage_db_record_id,
-        validation_status=data_package.validation_status,
-        result_data=_load_json(data_package.result_data_json),
-        scheduler_observation=scheduler_observation,
-        manage_db_record=manage_db_record,
-        fetched_at=None if fetched_at is None else fetched_at.isoformat(),
-    )
-    data_package.raw_files_json = _dump_json(raw_file_refs)
-    data_package.metadata_json = _dump_json(metadata_summary)
-    data_package.process_data_json = _dump_json(process_projection)
-    data_package.result_data_json = _dump_json(result_projection)
-    data_package.log_data_json = _dump_json(log_projection)
-    data_package.scheduler_observation_json = _dump_json(scheduler_observation)
-    data_package.standard_data_ref_json = _dump_json(
-        _merge_standard_ref_with_live_record(standard_ref, manage_db_record)
-    )
-    if fetched_at is not None:
-        data_package.updated_at = fetched_at
-
-
 @dataclass(slots=True)
 class DataPackageIngestResult:
+    context_revision: int
     data_package: DataPackage
     execution: Execution | None
     round_completed: bool
     missing_steps: list[dict[str, Any]]
-
-
-def prepare_data_package(payload: DataPackageCreate, *, experiment_batch_id=None, settings=None):
-    """Existing Manage DB parsing, independent of any SQLAlchemy session or locks."""
-    standard_ref = _reference_projection(payload)
-    settings = settings or get_settings()
-    strict_parsing = payload.validation_status in VALIDATED_STATUSES and payload.instrument_code in PARSE_REQUIRED_FIELDS
-    live_record = None
-    live_fetch_error = None
-    derived_observation = {}
-    parsed_observation = {}
-    if payload.manage_db_record_id or standard_ref.get("record_id") or standard_ref.get("lookup_url"):
-        try:
-            live_record = ManageDbClient(settings).fetch_development_data(
-                record_id=None if payload.manage_db_record_id in (None, "") else str(payload.manage_db_record_id),
-                standard_ref=standard_ref,
-            )
-        except ManageDbClientError as error:
-            live_fetch_error = error
-            if not strict_parsing:
-                logger.warning("manage_db live fetch skipped: %s", error)
-    if live_record is not None:
-        derived_observation = _derive_scheduler_observation_from_manage_db(payload.instrument_code, live_record.payload)
-        parsed_dataset = ManageDbRawParser(settings).parse_record(
-            live_record, instrument_code=payload.instrument_code, sample_id=payload.sample_id,
-            experiment_batch_id=payload.experiment_batch_id or experiment_batch_id,
-        )
-        if parsed_dataset is not None:
-            parsed_observation = parsed_dataset.summary_observation
-    observation = _merge_observation_layers(derived_observation, parsed_observation, _non_empty_dict(payload.scheduler_observation))
-    if strict_parsing and not _has_required_scheduler_observation(payload.instrument_code, observation):
-        required = PARSE_REQUIRED_FIELDS[payload.instrument_code]
-        if live_fetch_error is not None:
-            raise ConflictError("validated " + f"{payload.instrument_code} data package could not fetch manage_db record "
-                                f"{payload.manage_db_record_id or standard_ref.get('record_id')}: {live_fetch_error}")
-        if live_record is None:
-            raise ConflictError(f"validated {payload.instrument_code} data package is missing a usable manage_db record reference; "
-                                f"required parsed field {required} was not produced")
-        raise ConflictError(f"validated {payload.instrument_code} data package did not produce required parsed field "
-                            f"{required} from manage_db record {live_record.record_id}")
-    return standard_ref, observation, live_record
 
 
 class ClosedLoopService:
@@ -583,7 +295,6 @@ class ClosedLoopService:
         execution: Execution,
         outcome: str,
         observation: dict[str, Any],
-        next_execution: Execution | None = None,
         now: datetime | None = None,
     ) -> None:
         now = now or utcnow()
@@ -616,48 +327,6 @@ class ClosedLoopService:
             created_at=now,
         )
 
-        if next_execution is not None:
-            next_payload = _load_json(next_execution.dispatch_payload)
-            self.record_event(
-                "task.regenerated",
-                campaign_id=campaign.id,
-                schedule_id=schedule.id,
-                execution_id=next_execution.id,
-                task_id=schedule.id,
-                run_id=next_execution.id,
-                payload={
-                    "previous_run_id": execution.id,
-                    "next_run_id": next_execution.id,
-                    "next_experiment_batch_id": next_payload.get("experiment_batch_id"),
-                    "mat_model_candidate_rank": next_payload.get("mat_model_candidate_rank"),
-                },
-                created_at=now,
-            )
-
-    def record_recommendation(
-        self,
-        recommendation: RecommendationRecord,
-        *,
-        created_at: datetime | None = None,
-    ) -> None:
-        created_at = created_at or utcnow()
-        self.record_event(
-            "recommendation.generated",
-            campaign_id=recommendation.campaign_id,
-            schedule_id=recommendation.schedule_id,
-            execution_id=recommendation.source_execution_id,
-            recommendation_id=recommendation.id,
-            task_id=recommendation.task_id,
-            run_id=recommendation.source_execution_id,
-            payload={
-                "model_id": recommendation.model_id,
-                "model_version": recommendation.model_version,
-                "input_dataset_version": recommendation.input_dataset_version,
-                "approval_status": recommendation.approval_status,
-            },
-            created_at=created_at,
-        )
-
     def ingest_data_package(
         self,
         payload: DataPackageCreate,
@@ -666,6 +335,7 @@ class ClosedLoopService:
         prepared: PreparedResult | tuple | None = None,
         commit: bool = True,
     ) -> DataPackageIngestResult:
+        from app.workflows.run_context import capture_run_context
         from app.schemas import InstrumentUploadCreate
         from app.services.acquisition import InstrumentUploadService
 
@@ -682,18 +352,18 @@ class ClosedLoopService:
                 attempt = service.resolve(execution.id, payload.instrument_code, payload.component_id, payload.node_run_id, payload.attempt)
                 pinned = service.pin(attempt, upload_request("data-package", payload))
                 if prepared is None:
-                    ref = _reference_projection(payload)
-                    if payload.manage_db_record_id or ref.get("record_id") or ref.get("lookup_url"):
+                    if has_manage_db_reference(payload):
                         raise ConflictError("prepare workflow data package parsing outside the state transaction first")
                     prepared = prepare_data_package(payload)
                 prepared = pinned.with_data(prepared)
             package, execution = service.ingest_package(payload, prepared, now)
+            revision = capture_run_context(self.session, execution.id)["revision"]
             if commit:
                 self.session.commit()
                 self.session.refresh(package)
                 self.session.refresh(execution)
             progress = _load_json(execution.feedback_observation).get("workflow_progress", {})
-            return DataPackageIngestResult(data_package=package, execution=execution,
+            return DataPackageIngestResult(data_package=package, execution=execution, context_revision=revision,
                 round_completed=bool(progress.get("is_complete")), missing_steps=progress.get("missing_steps", []))
         require_legacy_execution(self.session, execution.id)
         schedule = self.session.get(Schedule, execution.schedule_id)
@@ -734,18 +404,11 @@ class ClosedLoopService:
             template_version=payload.template_version,
             validation_status=payload.validation_status,
             manage_db_record_id=payload.manage_db_record_id,
-            raw_files_json="{}",
-            metadata_json="{}",
-            process_data_json="{}",
-            result_data_json="{}",
-            log_data_json="{}",
-            scheduler_observation_json=_dump_json(scheduler_observation),
-            standard_data_ref_json=_dump_json(standard_ref),
             note=payload.note,
             created_at=now,
             updated_at=now,
         )
-        _apply_data_package_snapshot(
+        apply_data_package_snapshot(
             data_package,
             standard_ref=standard_ref,
             scheduler_observation=scheduler_observation,
@@ -826,6 +489,7 @@ class ClosedLoopService:
                 created_at=now,
             )
 
+        revision = capture_run_context(self.session, data_package.execution_id)["revision"]
         if commit:
             self.session.commit()
             self.session.refresh(data_package)
@@ -833,7 +497,7 @@ class ClosedLoopService:
                 self.session.refresh(updated_execution)
 
         return DataPackageIngestResult(
-            data_package=data_package,
+            data_package=data_package, context_revision=revision,
             execution=updated_execution,
             round_completed=round_completed,
             missing_steps=missing_steps,
@@ -965,6 +629,8 @@ class ClosedLoopService:
         *,
         instrument_code: str | None = None,
     ) -> list[EdgeContextRead]:
+        from app.workflows.run_context import read_run_context
+
         execution = self.session.get(Execution, execution_id)
         if execution is None:
             raise NotFoundError(f"execution {execution_id} not found")
@@ -980,6 +646,7 @@ class ClosedLoopService:
             return []
 
         round_sample_id = self._round_sample_id(dispatch_payload)
+        run_context = read_run_context(self.session, execution.id)
         contexts: list[EdgeContextRead] = []
         for code, component in instrument_components.items():
             if instrument_code and code != instrument_code:
@@ -987,6 +654,7 @@ class ClosedLoopService:
             component_payload = component if isinstance(component, dict) else {}
             contexts.append(
                 EdgeContextRead(
+                    run_context=run_context,
                     campaign_id=None if campaign is None else campaign.id,
                     task_id=str(dispatch_payload.get("task_id") or schedule.id),
                     run_id=str(dispatch_payload.get("run_id") or execution.id),
@@ -1078,7 +746,6 @@ class ClosedLoopService:
         schedule_id: str | None,
         execution_id: str | None = None,
         data_package_id: str | None = None,
-        recommendation_id: str | None = None,
         task_id: str | None,
         run_id: str | None,
         payload: dict[str, Any],
@@ -1090,7 +757,6 @@ class ClosedLoopService:
             schedule_id=schedule_id,
             execution_id=execution_id,
             data_package_id=data_package_id,
-            recommendation_id=recommendation_id,
             task_id=task_id,
             run_id=run_id,
             payload_json=_dump_json(payload),
@@ -1128,23 +794,6 @@ class ClosedLoopService:
             )
         raise NotFoundError("unable to resolve execution from data package payload")
 
-    def _fetch_live_manage_db_record(
-        self,
-        *,
-        record_id: str | None,
-        standard_ref: dict[str, Any],
-    ) -> ManageDbRecord | None:
-        if record_id in (None, "") and not standard_ref.get("record_id") and not standard_ref.get("lookup_url"):
-            return None
-        try:
-            return ManageDbClient(get_settings()).fetch_development_data(
-                record_id=None if record_id in (None, "") else str(record_id),
-                standard_ref=standard_ref,
-            )
-        except ManageDbClientError as exc:
-            logger.warning("manage_db live fetch skipped: %s", exc)
-            return None
-
     def _refresh_data_package_from_manage_db(
         self,
         data_package: DataPackage,
@@ -1153,49 +802,10 @@ class ClosedLoopService:
     ) -> bool:
         if is_workflow_execution(self.session, data_package.execution_id):
             return False
-        standard_ref = _load_json(data_package.standard_data_ref_json)
-        live_record = self._fetch_live_manage_db_record(
-            record_id=data_package.manage_db_record_id,
-            standard_ref=standard_ref,
-        )
-        if live_record is None:
+        now = now or utcnow()
+        refreshed_observation = refresh_data_package_snapshot(data_package, fetched_at=now)
+        if refreshed_observation is None:
             return False
-
-        current_result = _load_json(data_package.result_data_json)
-        current_observation = _load_json(data_package.scheduler_observation_json)
-        derived_observation = _derive_scheduler_observation_from_manage_db(
-            data_package.instrument_code,
-            live_record.payload,
-        )
-        parsed_observation: dict[str, Any] = {}
-        parsed_dataset = ManageDbRawParser(get_settings()).parse_record(
-            live_record,
-            instrument_code=data_package.instrument_code,
-            sample_id=data_package.sample_id,
-            experiment_batch_id=data_package.experiment_batch_id,
-        )
-        if parsed_dataset is not None:
-            parsed_observation = parsed_dataset.summary_observation
-        refreshed_observation = _merge_observation_layers(
-            current_observation,
-            derived_observation,
-            parsed_observation,
-        )
-        if (
-            current_result == live_record.payload
-            and standard_ref == _merge_standard_ref_with_live_record(standard_ref, live_record)
-            and current_observation == refreshed_observation
-        ):
-            return False
-
-        _apply_data_package_snapshot(
-            data_package,
-            standard_ref=standard_ref,
-            scheduler_observation=refreshed_observation,
-            manage_db_record=live_record,
-            fetched_at=now or utcnow(),
-        )
-        self.session.add(data_package)
 
         execution = self.session.get(Execution, data_package.execution_id)
         if (
@@ -1216,7 +826,7 @@ class ClosedLoopService:
                     observation=refreshed_observation,
                     note=data_package.note,
                 ),
-                now=now or utcnow(),
+                now=now,
                 commit=False,
             )
         return True

@@ -8,6 +8,7 @@ from sqlalchemy import (
     String, Text, UniqueConstraint, event, inspect,
 )
 from sqlalchemy.dialects.mysql import LONGTEXT, VARBINARY
+from sqlalchemy.dialects.postgresql import BYTEA
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -27,13 +28,15 @@ class ExactMessageId(TypeDecorator):
     cache_ok = True
 
     def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(BYTEA())
         return dialect.type_descriptor(VARBINARY(512) if dialect.name == "mysql" else String(128))
 
     def process_bind_param(self, value, dialect):
-        return value.encode("utf-8") if value is not None and dialect.name == "mysql" else value
+        return value.encode("utf-8") if value is not None and dialect.name in {"mysql", "postgresql"} else value
 
     def process_result_value(self, value, dialect):
-        return value.decode("utf-8") if value is not None and dialect.name == "mysql" else value
+        return bytes(value).decode("utf-8") if value is not None and dialect.name in {"mysql", "postgresql"} else value
 
 
 def require_message_id_schema(engine) -> None:
@@ -42,6 +45,10 @@ def require_message_id_schema(engine) -> None:
         raise ValueError("initialize workflow tables before starting workers")
     column = next((column for column in inspector.get_columns("workflow_message_inbox")
                    if column["name"] == "message_id"), None)
+    if getattr(getattr(engine, "dialect", None), "name", None) == "postgresql":
+        if column is None or not isinstance(column["type"], BYTEA):
+            raise ValueError("workflow inbox message_id must use BYTEA; explicit migration required")
+        return
     if column is None or not isinstance(column["type"], VARBINARY) or column["type"].length < 512:
         raise ValueError("workflow inbox message_id must use VARBINARY(512); explicit migration required")
 
@@ -102,6 +109,21 @@ class WorkflowRun(Timestamps, Base):
     workflow_version_id: Mapped[str] = mapped_column(ForeignKey("workflow_versions.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="running")
     decision_applied: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class WorkflowRunContext(Base):
+    __tablename__ = "workflow_run_contexts"
+    __table_args__ = (Index("ix_run_context_due", "next_attempt_at", "run_id"), MYSQL_OPTIONS)
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("executions.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    facts_json: Mapped[str] = mapped_column(JSON_TEXT, nullable=False)
+    summary: Mapped[str | None] = mapped_column(Text)
+    summary_revision: Mapped[int | None] = mapped_column(Integer)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    claim_token: Mapped[str | None] = mapped_column(String(36))
+    # While claimed, the next due time is the lease expiry. NULL means no work is due.
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, default=utcnow)
 
 
 class NodeRun(Identity, Timestamps, Base):
@@ -199,6 +221,43 @@ class ResourceReservation(Identity, Timestamps, Base):
     released_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class PlanningRoute(Base):
+    """Only explicit registrations take part in scheduling, never legacy resource IDs."""
+    __tablename__ = "workflow_planning_routes"
+    __table_args__ = (UniqueConstraint("gateway_id", "adapter_id", "instrument_code",
+                                       name="uq_planning_route"), MYSQL_OPTIONS)
+
+    resource_id: Mapped[str] = mapped_column(ForeignKey("workflow_device_resources.id"), primary_key=True)
+    gateway_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    adapter_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    instrument_code: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="available")
+
+
+class PlanningQueue(Base):
+    __tablename__ = "workflow_planning_queue"
+    __table_args__ = (Index("ix_planning_queue_ready", "resource_id", "ready_at"), MYSQL_OPTIONS)
+
+    node_run_id: Mapped[str] = mapped_column(ForeignKey("workflow_node_runs.id"), primary_key=True)
+    resource_id: Mapped[str] = mapped_column(ForeignKey("workflow_device_resources.id"), nullable=False)
+    ready_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    priority: Mapped[int] = mapped_column(Integer, nullable=False)
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime)
+    duration: Mapped[int | None] = mapped_column(Integer)
+    position: Mapped[int | None] = mapped_column(Integer)
+
+
+class PlanningDecision(Identity, Base):
+    __tablename__ = "workflow_planning_decisions"
+    __table_args__ = (Index("ix_planning_decisions_created", "created_at"), MYSQL_OPTIONS)
+
+    revision: Mapped[str] = mapped_column(String(64), nullable=False)
+    changes_json: Mapped[str] = mapped_column(JSON_TEXT, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
 class MessageOutbox(Timestamps, Base):
     __tablename__ = "workflow_message_outbox"
     __table_args__ = (
@@ -255,8 +314,24 @@ class ExecutorJob(Identity, Timestamps, Base):
     leased_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class WorkflowListDeletion(Base):
+    __tablename__ = "workflow_list_deletions"
+    __table_args__ = (
+        CheckConstraint("kind in ('workflow', 'run')", name="ck_workflow_list_deletion_kind"),
+        MYSQL_OPTIONS,
+    )
+
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    entity_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 WORKFLOW_TABLES = tuple(model.__table__ for model in (
-    WorkflowDefinition, WorkflowVersion, WorkflowScheduleBinding, WorkflowRun,
+    WorkflowDefinition, WorkflowVersion, WorkflowScheduleBinding, WorkflowRun, WorkflowRunContext,
     NodeRun, NodeAttempt, NodeDataPackageLink,
-    MessageOutbox, MessageInbox, ExecutorJob,
+    MessageOutbox, MessageInbox, ExecutorJob, WorkflowListDeletion,
+))
+
+PLANNING_TABLES = tuple(model.__table__ for model in (
+    DeviceResource, ResourceReservation, PlanningRoute, PlanningQueue, PlanningDecision,
 ))

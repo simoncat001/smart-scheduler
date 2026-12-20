@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import UTC, timedelta
 import hashlib
-import json
 from uuid import uuid4
 from threading import Event, Lock, Thread
 import sys
@@ -10,17 +9,21 @@ import sys
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.services.exceptions import ConflictError, DomainError
 from app.models import utcnow
+from app.workflows.persistence import insert_once
 from app.workflows.definitions import canonical_json
 from app.workflows.engine import db_time, validated_ports
 from app.workflows.messaging import EventConsumer, MessagingService
 from app.workflows.models import ExecutorJob, MessageOutbox
 from app.workflows.registry import validate_node_type, validate_schema
 from app.workflows.schemas import Identifier, MessageEnvelope, NodeDefinition
+from app.workflows.protocol import command_operation, event_payload, messaging_version as validate_version, operation_for_type
+
+
+LOCAL_ADAPTERS = {"parser": "manage_db", "simulator": "simulator"}
+LOCAL_NODE_TYPES = {"parser": {"data_parse"}, "simulator": {"instrument_task", "data_upload", "data_collect"}}
 
 
 def command_spec(command):
@@ -29,11 +32,16 @@ def command_spec(command):
         spec = NodeDefinition.model_validate({
             "id": command.node_id, "label": command.node_id, "type": payload["node_type"],
             "type_version": payload["type_version"], "config": payload["config"],
+            "runtime_params": payload.get("runtime_params", {}),
+            "completion_policy": payload.get("completion_policy"),
             "inputs": payload["input_ports"], "outputs": payload["output_ports"],
             "timeouts": payload["timeouts"], "executor": {"kind": payload["executor_kind"],
                 "gateway_id": command.gateway_id, "adapter_id": command.adapter_id},
         })
         validate_node_type(spec)
+        command_operation(command)
+        if spec.type == "data_collect" and validate_version(payload.get("messaging_version", 1)) != 2:
+            raise ValueError("collection requires business protocol")
         for port in [*spec.inputs.values(), *spec.outputs.values()]:
             validate_schema(port.json_schema)
         validated_ports(spec.inputs, payload["inputs"])
@@ -52,22 +60,38 @@ def _scope(command):
 class ExecutorService:
     """Durable command/job transitions, flush-only and without adapter or broker I/O."""
 
-    def __init__(self, session, *, role, simulator_enabled=False, topic_prefix="scheduler", lease_seconds=120):
-        if role not in {"model", "parser", "simulator"} or not 5 <= lease_seconds <= 3600:
+    def __init__(self, session, *, role, simulator_enabled=False, topic_prefix="scheduler", lease_seconds=120,
+                 source_topic=None, messaging_version=None):
+        if role not in LOCAL_ADAPTERS or not 5 <= lease_seconds <= 3600:
             raise ValueError("invalid executor role or lease")
         self.session, self.role = session, role
         self.simulator_enabled, self.lease_seconds = simulator_enabled, lease_seconds
         self.messages = MessagingService(session, topic_prefix)
+        self.source_topic, self.messaging_version = source_topic, messaging_version
+
+    def _validate_route(self, command, executor_id):
+        try:
+            contract = validate_version(command.payload.get("messaging_version", 1))
+            command_operation(command)
+        except ValueError as error:
+            raise ConflictError("invalid command business contract") from error
+        if self.messaging_version is not None and contract != self.messaging_version:
+            raise ConflictError("command protocol does not match consumer mode")
+        expected = f"{self.messages.topic_prefix}.commands.{executor_id}"
+        if contract == 1 and self.role == "parser":
+            expected = f"{self.messages.topic_prefix}.parse.commands"
+        if self.source_topic is not None and self.source_topic != expected:
+            raise ConflictError("command source topic belongs to another executor")
 
     def _handler(self, executor_id):
         return "executor:" + hashlib.sha256(executor_id.encode()).hexdigest()[:48]
 
     def _validate(self, command, executor_id, now):
+        self._validate_route(command, executor_id)
         TypeAdapter(Identifier).validate_python(executor_id)
         if command.gateway_id != executor_id:
             raise ConflictError("command belongs to another executor/gateway")
-        expected = {"model": "mat_model", "parser": "manage_db", "simulator": "simulator"}[self.role]
-        if command.adapter_id != expected or command.fencing_generation is not None:
+        if command.adapter_id != LOCAL_ADAPTERS[self.role] or command.fencing_generation is not None:
             raise ConflictError("executor role/adapter ownership mismatch")
         if self.role == "simulator" and not self.simulator_enabled:
             raise ConflictError("simulator requires explicit enablement")
@@ -75,15 +99,17 @@ class ExecutorService:
             raise ConflictError("executor accepts execute/cancel commands only")
         if command.expires_at is None or db_time(command.expires_at) <= now:
             raise ConflictError("expired command is not executable")
+        supported = LOCAL_NODE_TYPES[self.role]
         if command.message_type == "command.execute":
             spec = command_spec(command)
-            expected_types = {"model": {"model_inference"}, "parser": {"data_parse"},
-                              "simulator": {"instrument_task", "data_upload"}}[self.role]
-            if spec.type not in expected_types:
+            if spec.type not in supported:
                 raise ConflictError("executor node-type ownership mismatch")
-        elif command.payload.keys() - {"reason", "require_cancellation_tombstone"} or (
+        elif command.payload.keys() - {"reason", "require_cancellation_tombstone", "messaging_version", "operation", "completion_policy"} or (
                 command.payload.get("require_cancellation_tombstone") is not True):
             raise ConflictError("cancel requires a durable cancellation tombstone")
+        if command_operation(command) is not None:
+            if command_operation(command) not in {operation_for_type(kind) for kind in supported}:
+                raise ConflictError("business operation belongs to another executor role")
 
     def _job(self, command, executor_id, now):
         identity = str(uuid4())
@@ -91,19 +117,16 @@ class ExecutorService:
                   "run_id": command.run_id, "envelope_json": command.model_dump_json(),
                   "status": "cancelled" if command.message_type == "command.cancel" else "accepted",
                   "outputs_json": "{}", "created_at": now, "updated_at": now}
-        dialect = self.session.get_bind().dialect.name
-        if dialect == "mysql":
-            statement = mysql_insert(ExecutorJob).values(**values).on_duplicate_key_update(id=ExecutorJob.id)
-        elif dialect == "sqlite":
-            statement = sqlite_insert(ExecutorJob).values(**values).on_conflict_do_nothing(index_elements=["command_id"])
-        else:
-            raise ValueError("executor persistence requires MySQL")
-        self.session.execute(statement)
+        insert_once(self.session, ExecutorJob, values, conflict_columns=('command_id',))
         job = self.session.scalar(select(ExecutorJob).where(ExecutorJob.command_id == command.command_id)
                                   .with_for_update().execution_options(populate_existing=True))
         previous = MessageEnvelope.model_validate_json(job.envelope_json)
         if job.executor_id != executor_id or _scope(previous) != _scope(command):
             raise ConflictError("command ID reused with conflicting executor ownership")
+        if (validate_version(previous.payload.get("messaging_version", 1)) != validate_version(command.payload.get("messaging_version", 1))
+                or previous.payload.get("completion_policy") != command.payload.get("completion_policy")
+                or command_operation(previous) != command_operation(command)):
+            raise ConflictError("command ID reused with conflicting business contract")
         if command.message_type == previous.message_type == "command.execute" and (
                 canonical_json(command.model_dump(mode="json")) != canonical_json(previous.model_dump(mode="json"))):
             raise ConflictError("command ID reused with different immutable inputs")
@@ -116,7 +139,7 @@ class ExecutorService:
         if existing is not None:
             return
         event = command.model_copy(update={"message_id": message_id, "message_type": kind,
-            "occurred_at": now.replace(tzinfo=UTC), "expires_at": None, "payload": payload or {}})
+            "occurred_at": now.replace(tzinfo=UTC), "expires_at": None, "payload": event_payload(command, kind, payload or {})})
         self.session.add(MessageOutbox(message_id=message_id, topic=f"{self.messages.topic_prefix}.events",
             message_key=command.run_id, envelope_json=event.model_dump_json(), next_attempt_at=now))
 
@@ -164,6 +187,14 @@ class ExecutorService:
             return self.messages._quarantine(row, raw, source, "invalid, expired or conflicting executor command", now).value
         canonical = canonical_json(command.model_dump(mode="json"))
         canonical_digest = hashlib.sha256(canonical.encode()).hexdigest()
+        try:
+            self._validate_route(command, executor_id)
+        except DomainError:
+            route_id = "route:" + hashlib.sha256(raw + str(self.source_topic).encode() + str(self.messaging_version).encode()).hexdigest()
+            row, fresh = self.messages._reserve(handler + "-route", route_id, digest, canonical, now)
+            if not fresh:
+                return "duplicate"
+            return self.messages._quarantine(row, raw, source, "invalid command topic or protocol", now).value
         row, fresh = self.messages._reserve(handler, command.message_id, canonical_digest, canonical, now)
         if not fresh:
             if row.digest == canonical_digest:
@@ -191,8 +222,7 @@ class ExecutorService:
         if job is None:
             return None
         command = MessageEnvelope.model_validate_json(job.envelope_json)
-        expected_adapter = {"model": "mat_model", "parser": "manage_db", "simulator": "simulator"}[self.role]
-        if command.adapter_id != expected_adapter or self.role == "simulator" and not self.simulator_enabled:
+        if command.adapter_id != LOCAL_ADAPTERS[self.role] or self.role == "simulator" and not self.simulator_enabled:
             raise ConflictError("job belongs to another role or disabled simulator")
         command_spec(command)
         if self.role == "simulator" and job.status == "running" or (
@@ -207,6 +237,19 @@ class ExecutorService:
         self._emit(job, "node.started", now, suffix=job.lease_owner)
         self.session.flush()
         return job
+
+    def mark_collecting(self, job_id, now, *, lease_owner):
+        from app.workflows.lifecycle import requires_collection
+
+        now = db_time(now)
+        job = self.session.scalar(select(ExecutorJob).where(ExecutorJob.id == job_id)
+                                  .with_for_update().execution_options(populate_existing=True))
+        if job is None or job.status != "running" or job.lease_owner != lease_owner or job.leased_until <= now:
+            raise ConflictError("executor lease no longer owns this job")
+        if not requires_collection(MessageEnvelope.model_validate_json(job.envelope_json)):
+            raise ConflictError("job does not have an internal collection lifecycle")
+        self._emit(job, "node.collecting", now)
+        self.session.flush()
 
     def renew(self, job_id, lease_owner, now):
         now = db_time(now)
@@ -224,9 +267,17 @@ class ExecutorService:
                                   .with_for_update().execution_options(populate_existing=True))
         if job is None or job.status != "running" or job.lease_owner != lease_owner or job.leased_until <= now:
             raise ConflictError("executor lease no longer owns this job")
-        spec = command_spec(MessageEnvelope.model_validate_json(job.envelope_json))
+        command = MessageEnvelope.model_validate_json(job.envelope_json)
+        spec = command_spec(command)
         try:
             outputs = validated_ports(spec.outputs, outputs)
+            from app.workflows.collection import validate_collection_outputs
+
+            validate_collection_outputs(command, spec, outputs)
+            if spec.completion_policy == "collection":
+                from app.workflows.lifecycle import validate_result_scope
+
+                validate_result_scope(command, outputs)
         except ValueError as error:
             raise ConflictError("executor outputs failed validation") from error
         job.outputs_json, job.status = canonical_json(outputs), "completed"
@@ -247,13 +298,15 @@ class ExecutorService:
 
 class CommandConsumer(EventConsumer):
     def __init__(self, session_factory, consumer, *, role, executor_id, simulator_enabled=False,
-                 topic_prefix="scheduler", clock=utcnow):
+                 topic_prefix="scheduler", clock=utcnow, messaging_version=1):
         super().__init__(session_factory, consumer, topic_prefix, clock)
         self.role, self.executor_id, self.simulator_enabled = role, executor_id, simulator_enabled
+        self.messaging_version = validate_version(messaging_version)
 
-    def _handle(self, session, raw, source, now):
+    def _handle_message(self, session, message, source, now):
         return ExecutorService(session, role=self.role, simulator_enabled=self.simulator_enabled,
-            topic_prefix=self.topic_prefix).ingest(raw, self.executor_id, source, now)
+            topic_prefix=self.topic_prefix, source_topic=message.topic(), messaging_version=self.messaging_version
+        ).ingest(message.value() or b"", self.executor_id, source, now)
 
 
 class ExecutorRunner:
@@ -303,7 +356,11 @@ class ExecutorRunner:
             command = MessageEnvelope.model_validate_json(envelope)
             try:
                 outputs = self.adapters.execute(command, ExecutionContext.from_command(command))
-                outputs = validated_ports(command_spec(command).outputs, outputs)
+                spec = command_spec(command)
+                outputs = validated_ports(spec.outputs, outputs)
+                from app.workflows.collection import validate_collection_outputs
+
+                validate_collection_outputs(command, spec, outputs)
                 canonical_json(outputs)
             except Exception:
                 with self.session_factory() as session, session.begin():

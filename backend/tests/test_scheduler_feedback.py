@@ -1,27 +1,32 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
+from sqlalchemy import select
 
 from app.config import Settings
 from app.database import Database
 from app.enums import ScheduleStatus
 from app.main import create_app
 from app.materials import extract_predicted_composition
-from app.models import CampaignScheduleLink, Schedule, utcnow
-from app.schemas import DataPackageCreate, FeedbackCreate, InstrumentUploadCreate, ScheduleCreate
+from app.models import CampaignScheduleLink, ModelInferenceRun, RecommendationRecord, Schedule, utcnow
+from app.schemas import (
+    DataPackageCreate,
+    FeedbackCreate,
+    InstrumentUploadCreate,
+    ScheduleCreate,
+    ScheduleUpdate,
+)
 from app.services.acquisition import InstrumentUploadService
 from app.services.closed_loop import ClosedLoopService
 from app.services.feedback import FeedbackService
-from app.services.manage_db_client import ManageDbClient, ManageDbRecord, ManageDbSearchResult
+from app.services.manage_db_client import ManageDbClient, ManageDbRecord
 from app.services.manage_db_raw_parser import ManageDbRawParser
-from app.services.mat_model_service import MatModelService
-from app.services.recommendations import RecommendationService
 from app.services.scheduler import SchedulerService
 
 
@@ -118,6 +123,8 @@ def test_failure_feedback_shortens_retry_window_and_raises_priority(session):
 
 
 def test_tick_auto_closes_timeout_and_pauses_after_threshold(session):
+    from app.workflows.run_context import read_run_context
+
     service = SchedulerService(session)
     now = utcnow()
     schedule = service.create_schedule(
@@ -135,7 +142,7 @@ def test_tick_auto_closes_timeout_and_pauses_after_threshold(session):
         now=now,
     )
 
-    service.dispatch_due_schedules(now=now)
+    dispatched, _ = service.dispatch_due_schedules(now=now)
     executions, timed_out = service.dispatch_due_schedules(now=now + timedelta(seconds=6))
 
     session.refresh(schedule)
@@ -143,6 +150,7 @@ def test_tick_auto_closes_timeout_and_pauses_after_threshold(session):
     assert timed_out == 1
     assert schedule.status == "paused"
     assert schedule.awaiting_feedback is False
+    assert read_run_context(session, dispatched[0].id)["execution_status"] == "timeout"
 
 
 def test_api_smoke_flow(database):
@@ -209,7 +217,28 @@ def test_root_serves_ui_entry_or_build_hint(database):
         assert "/assets/" in response.text or "前端构建产物尚未生成" in response.text
 
 
-def test_mat_model_space_endpoint_returns_13x13_batch_plan(database):
+def test_ui_caches_only_versioned_bundles(tmp_path, monkeypatch):
+    index = tmp_path / "index.html"
+    index.write_text("<html></html>")
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    monkeypatch.setattr("app.main.UI_INDEX_FILE", index)
+    monkeypatch.setattr("app.main.UI_ASSETS_DIR", assets)
+    for name in ("workflow-node-P9_aB-z0.js", "index-AbCd8765.css", "config.js"):
+        (assets / name).write_text("/* test */")
+
+    app = create_app(Settings(database_url=f"sqlite:///{tmp_path / 'ui.db'}", scheduler_enabled=False))
+    with TestClient(app) as client:
+        for path in ("/", "/assets/config.js"):
+            assert client.get(path).headers["cache-control"] == "no-cache"
+        for name in ("workflow-node-P9_aB-z0.js", "index-AbCd8765.css"):
+            response = client.get(f"/assets/{name}")
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "max-age=31536000, immutable"
+        assert client.get("/assets/missing-AbCd8765.js").status_code == 404
+
+
+def test_local_model_endpoints_are_removed(database):
     app = create_app(
         Settings(
             database_url=f"sqlite:///{(database.engine.url.database)}",
@@ -218,16 +247,8 @@ def test_mat_model_space_endpoint_returns_13x13_batch_plan(database):
         )
     )
     with TestClient(app) as client:
-        response = client.get("/api/v1/mat-model/space")
-        assert response.status_code == 200
-        payload = response.json()
-        assert payload["predicted_composition_space"]["grid_shape"]["rows"] == 13
-        assert payload["predicted_composition_space"]["grid_shape"]["cols"] == 13
-        assert payload["predicted_composition_space"]["grid_shape"]["total_samples"] == 169
-        assert payload["predicted_batch_plan"]["rows"] == 13
-        assert payload["predicted_batch_plan"]["cols"] == 13
-        assert payload["predicted_batch_plan"]["total_samples"] == 169
-        assert len(payload["predicted_batch_plan"]["samples"]) == 169
+        assert client.get("/api/v1/recommendations").status_code == 404
+        assert client.get("/api/v1/mat-model/space").status_code == 404
 
 
 def test_tizrnbv_schedule_normalizes_workflow_payload(session):
@@ -377,56 +398,7 @@ def test_api_rejects_invalid_tizrnbv_sum(database):
         assert response.status_code == 422
 
 
-def test_recommendation_engine_suggests_higher_temperature_when_metric_below_target(session):
-    service = SchedulerService(session)
-    now = utcnow()
-    schedule = service.create_schedule(
-        ScheduleCreate(
-            name="anneal-opt",
-            target="materials/furnace-02",
-            base_interval_seconds=1800,
-            min_interval_seconds=300,
-            max_interval_seconds=7200,
-            retry_delay_seconds=120,
-            feedback_timeout_seconds=900,
-            priority=7,
-            payload={
-                "material_system": "Li-rich layered oxide",
-                "experiment_stage": "annealing",
-                "temperature_c": 850,
-                "duration_h": 8,
-                "measurement_metric": "I(003)/I(104)",
-                "target_metric_value": 1.5,
-                "optimize_goal": "maximize",
-            },
-        ),
-        now=now,
-    )
-
-    execution = service.dispatch_due_schedules(now=now)[0][0]
-    FeedbackService(session).submit_feedback(
-        execution.id,
-        FeedbackCreate(
-            outcome="partial",
-            quality_score=0.72,
-            latency_ms=2400,
-            observation={
-                "metric_name": "I(003)/I(104)",
-                "metric_value": "1.31",
-                "metric_unit": "ratio",
-            },
-            note="peak split improved but still below target",
-        ),
-        now=now + timedelta(minutes=5),
-    )
-
-    recommendation = RecommendationService(session).list_recommendations(limit=10)[0]
-    assert recommendation.schedule_id == schedule.id
-    assert recommendation.suggested_payload["temperature_c"] == 860.0
-    assert recommendation.suggested_payload["duration_h"] == 8.5
-
-
-def test_recommendation_api_and_patch_update_schedule(database):
+def test_patch_updates_schedule_payload_after_feedback(database):
     app = create_app(
         Settings(
             database_url=f"sqlite:///{(database.engine.url.database)}",
@@ -470,186 +442,16 @@ def test_recommendation_api_and_patch_update_schedule(database):
             },
         )
 
-        recommendations = client.get("/api/v1/recommendations?limit=5")
-        assert recommendations.status_code == 200
-        suggested_payload = recommendations.json()[0]["suggested_payload"]
-
         updated = client.patch(
             f"/api/v1/schedules/{schedule_id}",
-            json={"payload": suggested_payload, "description": "apply recommendation"},
+            json={"payload": {"temperature_c": 790}, "description": "updated temperature"},
         )
         assert updated.status_code == 200
         assert updated.json()["payload"]["temperature_c"] == 790.0
-        assert updated.json()["description"] == "apply recommendation"
+        assert updated.json()["description"] == "updated temperature"
 
 
-def test_tizrnbv_recommendation_prefers_sputter_calibration_when_eds_drifts(session):
-    service = SchedulerService(session)
-    now = utcnow()
-    schedule = service.create_schedule(
-        ScheduleCreate(
-            name="tizrnbv-calibration",
-            target="materials/sputter-cluster-03",
-            base_interval_seconds=1800,
-            min_interval_seconds=300,
-            max_interval_seconds=7200,
-            payload={
-                "material_system": "Ti-Zr-Nb-V quaternary thin film",
-                "ti_at": 25,
-                "zr_at": 25,
-                "nb_at": 30,
-                "v_at": 20,
-                "target_hardness_gpa": 14.0,
-                "composition_tolerance_at": 1.5,
-            },
-        ),
-        now=now,
-    )
-
-    execution = service.dispatch_due_schedules(now=now)[0][0]
-    FeedbackService(session).submit_feedback(
-        execution.id,
-        FeedbackCreate(
-            outcome="partial",
-            quality_score=0.7,
-            latency_ms=1800,
-            observation={
-                "deposition_sample_id": "TZNV-CAL-01-R01",
-                "sputter_run_id": "SPT-20260320-03",
-                "xrd_phase": "bcc",
-                "hardness_gpa": 12.6,
-                "measured_composition_at_percent": {
-                    "ti_at": 20.0,
-                    "zr_at": 29.0,
-                    "nb_at": 31.0,
-                    "v_at": 20.0,
-                },
-            },
-            note="composition drift observed after sputtering",
-        ),
-        now=now + timedelta(minutes=5),
-    )
-
-    recommendation = RecommendationService(session).list_recommendations(limit=10)[0]
-    assert recommendation.schedule_id == schedule.id
-    assert recommendation.suggested_payload["next_action"] == "recalibrate_sputter_power"
-    assert "偏离模型设定" in recommendation.summary
-
-
-def test_tizrnbv_recommendation_uses_mat_model_first_batch_candidate(session):
-    service = SchedulerService(session)
-    now = utcnow()
-    schedule = service.create_schedule(
-        ScheduleCreate(
-            name="tizrnbv-mat-model-bootstrap",
-            target="materials/sputter-cluster-11",
-            base_interval_seconds=1800,
-            min_interval_seconds=300,
-            max_interval_seconds=7200,
-            payload={
-                "material_system": "Ti-Zr-Nb-V quaternary thin film",
-                "sample_batch": "TZNV-MM-BOOT",
-                "ti_at": 25,
-                "zr_at": 25,
-                "nb_at": 30,
-                "v_at": 20,
-                "target_hardness_gpa": 14.0,
-            },
-        ),
-        now=now,
-    )
-
-    candidate = MatModelService().pick_next_candidate(used_payloads=[], preferred_rank=1)
-    assert candidate is not None
-
-    recommendation = RecommendationService(session).list_recommendations(limit=10)[0]
-    suggested = recommendation.suggested_payload["mat_model_candidate_composition_at_percent"]
-
-    assert recommendation.schedule_id == schedule.id
-    assert recommendation.suggested_payload["mat_model_candidate_source"] == "experimental_batch"
-    assert recommendation.suggested_payload["mat_model_candidate_rank"] == candidate.rank
-    assert recommendation.suggested_payload["model_version"].startswith("mat_model/")
-    assert recommendation.suggested_payload["predicted_composition_space"]["grid_shape"]["total_samples"] == 169
-    assert recommendation.suggested_payload["predicted_batch_plan"]["total_samples"] == 169
-    assert suggested["ti_at"] == pytest.approx(candidate.composition["ti_at"], abs=1e-3)
-    assert suggested["zr_at"] == pytest.approx(candidate.composition["zr_at"], abs=1e-3)
-    assert suggested["nb_at"] == pytest.approx(candidate.composition["nb_at"], abs=1e-3)
-    assert suggested["v_at"] == pytest.approx(candidate.composition["v_at"], abs=1e-3)
-    assert "mat_model" in recommendation.summary
-
-
-def test_tizrnbv_recommendation_advances_to_next_mat_model_candidate(session):
-    mat_model_service = MatModelService()
-    first_candidate = mat_model_service.pick_next_candidate(used_payloads=[], preferred_rank=1)
-    assert first_candidate is not None
-
-    payload = mat_model_service.build_schedule_payload(
-        base_payload={
-            "material_system": "Ti-Zr-Nb-V quaternary thin film",
-            "sample_batch": "TZNV-MM-NEXT",
-            "target_hardness_gpa": 14.0,
-        },
-        candidate=first_candidate,
-    )
-
-    service = SchedulerService(session)
-    now = utcnow()
-    schedule = service.create_schedule(
-        ScheduleCreate(
-            name="tizrnbv-mat-model-next",
-            target="materials/sputter-cluster-12",
-            base_interval_seconds=1800,
-            min_interval_seconds=300,
-            max_interval_seconds=7200,
-            payload=payload,
-        ),
-        now=now,
-    )
-
-    execution = service.dispatch_due_schedules(now=now)[0][0]
-    FeedbackService(session).submit_feedback(
-        execution.id,
-        FeedbackCreate(
-            outcome="success",
-            quality_score=0.93,
-            latency_ms=2100,
-            observation={
-                "deposition_sample_id": "TZNV-MM-NEXT-R01",
-                "sputter_run_id": "SPT-20260325-12",
-                "xrd_phase": "bcc",
-                "hardness_gpa": 11.0,
-                "measured_composition_at_percent": {
-                    "ti_at": first_candidate.composition["ti_at"] + 0.2,
-                    "zr_at": first_candidate.composition["zr_at"] - 0.1,
-                    "nb_at": first_candidate.composition["nb_at"] - 0.1,
-                    "v_at": first_candidate.composition["v_at"],
-                },
-            },
-        ),
-        now=now + timedelta(minutes=5),
-    )
-
-    next_candidate = mat_model_service.pick_next_candidate(
-        used_payloads=[payload, schedule_to_dict(execution.dispatch_payload)],
-        preferred_rank=2,
-    )
-    assert next_candidate is not None
-
-    recommendation = RecommendationService(session).list_recommendations(limit=10)[0]
-    suggested = recommendation.suggested_payload["mat_model_candidate_composition_at_percent"]
-
-    assert recommendation.schedule_id == schedule.id
-    assert recommendation.suggested_payload["next_action"] == "run_mat_model_candidate"
-    assert recommendation.suggested_payload["mat_model_candidate_rank"] == next_candidate.rank
-    assert recommendation.suggested_payload["predicted_batch_plan"]["total_samples"] == 169
-    assert suggested["ti_at"] == pytest.approx(next_candidate.composition["ti_at"], abs=1e-3)
-    assert suggested["zr_at"] == pytest.approx(next_candidate.composition["zr_at"], abs=1e-3)
-    assert suggested["nb_at"] == pytest.approx(next_candidate.composition["nb_at"], abs=1e-3)
-    assert suggested["v_at"] == pytest.approx(next_candidate.composition["v_at"], abs=1e-3)
-    assert "mat_model 候选" in recommendation.summary
-
-
-def test_tizrnbv_feedback_enriches_workflow_progress(session):
+def test_tizrnbv_feedback_schedules_next_round_with_existing_payload(session):
     service = SchedulerService(session)
     now = utcnow()
     schedule = service.create_schedule(
@@ -671,7 +473,9 @@ def test_tizrnbv_feedback_enriches_workflow_progress(session):
         now=now,
     )
 
+    original_payload = schedule.payload
     execution = service.dispatch_due_schedules(now=now)[0][0]
+    completed_at = now + timedelta(minutes=5)
     FeedbackService(session).submit_feedback(
         execution.id,
         FeedbackCreate(
@@ -691,31 +495,37 @@ def test_tizrnbv_feedback_enriches_workflow_progress(session):
                 },
             },
         ),
-        now=now + timedelta(minutes=5),
+        now=completed_at,
     )
 
     session.refresh(schedule)
     session.refresh(execution)
     observation = schedule_to_dict(execution.feedback_observation)
-    executions = SchedulerService(session).list_executions(schedule_id=schedule.id, limit=5)
-    next_execution = executions[0]
-    next_payload = schedule_to_dict(next_execution.dispatch_payload)
-
-    assert schedule.awaiting_feedback is True
+    assert execution.status == "success"
+    assert schedule.awaiting_feedback is False
     assert observation["closed_loop_ready"] is True
     assert observation["workflow_progress"]["is_complete"] is True
     assert observation["workflow_progress"]["completed_count"] == 4
-    assert observation["auto_dispatch"]["triggered"] is True
-    assert observation["auto_dispatch"]["next_execution_id"] == next_execution.id
+    assert "auto_dispatch" not in observation
+    assert session.scalar(select(ModelInferenceRun.id)) is None
+    assert session.scalar(select(RecommendationRecord.id)) is None
+    assert schedule.payload == original_payload
+    due = schedule.next_run_at
+    assert due == completed_at + timedelta(seconds=1800)
+    assert service.dispatch_due_schedules(now=due - timedelta(microseconds=1))[0] == []
+    [next_execution], _ = service.dispatch_due_schedules(now=due)
+    next_payload = schedule_to_dict(next_execution.dispatch_payload)
+    assert schedule.awaiting_feedback is True
     assert next_execution.status == "awaiting_feedback"
     assert next_payload["experiment_round_index"] == 2
-    assert next_payload["mat_model_candidate_rank"] >= 1
+    assert next_payload["ti_at"] == 24
+    assert "mat_model_candidate_rank" not in next_payload
 
 
 def test_tizrnbv_success_feedback_requires_all_steps(session):
     service = SchedulerService(session)
     now = utcnow()
-    schedule = service.create_schedule(
+    service.create_schedule(
         ScheduleCreate(
             name="tizrnbv-incomplete-success",
             target="materials/sputter-cluster-09",
@@ -748,6 +558,74 @@ def test_tizrnbv_success_feedback_requires_all_steps(session):
             ),
             now=now + timedelta(minutes=5),
         )
+
+
+def test_periodic_dispatch_leaves_historical_recommendation_unchanged(session):
+    scheduler = SchedulerService(session)
+    feedback = FeedbackService(session)
+    schedule = scheduler.create_schedule(
+        ScheduleCreate(name="legacy-recommendation", target="legacy/task", base_interval_seconds=60)
+    )
+    [source], _ = scheduler.dispatch_due_schedules(now=schedule.next_run_at)
+    success = FeedbackCreate(outcome="success", quality_score=0.8)
+    feedback.submit_feedback(
+        source.id, success, now=source.dispatched_at + timedelta(seconds=1)
+    )
+    history = ModelInferenceRun(
+        schedule_id=schedule.id, source_execution_id=source.id, status="dispatch_scheduled",
+    )
+    session.add(history)
+    session.add(RecommendationRecord(
+        schedule_id=schedule.id, task_id=schedule.id, source_execution_id=source.id,
+        approval_status="applied", fingerprint="historical",
+    ))
+    scheduler.update_schedule(
+        schedule.id, ScheduleUpdate(payload={"recommended_from_execution_id": source.id})
+    )
+
+    [next_execution], _ = scheduler.dispatch_due_schedules(now=schedule.next_run_at)
+
+    assert history.dispatched_execution_id is None
+    assert history.status == "dispatch_scheduled"
+    dispatch = json.loads(next_execution.dispatch_payload)
+    assert "recommended_from_execution_id" not in dispatch
+    assert dispatch["run_context"]["previous_round"] is None
+    assert json.loads(schedule.payload)["recommended_from_execution_id"] == source.id
+
+
+def test_reading_historical_recommendation_does_not_create_inference_record(database, session):
+    scheduler = SchedulerService(session)
+    schedule = scheduler.create_schedule(
+        ScheduleCreate(name="legacy-history", target="legacy/task", base_interval_seconds=60)
+    )
+    [execution], _ = scheduler.dispatch_due_schedules(now=schedule.next_run_at)
+    recommendation = RecommendationRecord(
+        schedule_id=schedule.id, task_id=schedule.id, source_execution_id=execution.id,
+        summary="Historical recommendation", fingerprint="historical",
+    )
+    session.add(recommendation)
+    session.commit()
+
+    app = create_app(Settings(database_url=str(database.engine.url), scheduler_enabled=False))
+    with TestClient(app) as client:
+        response = client.get(f"/api/v1/runs/{execution.id}")
+        assert response.status_code == 200, response.text
+        run = response.json()
+        assert run["execution"]["model_inference"] is None
+        assert [row["recommendation_id"] for row in run["recommendations"]] == [recommendation.id]
+        assert session.scalar(select(ModelInferenceRun.id)) is None
+
+        history = ModelInferenceRun(
+            schedule_id=schedule.id, source_execution_id=execution.id, recommendation_id=recommendation.id,
+            status="refreshed", summary="Saved inference",
+        )
+        session.add(history)
+        session.commit()
+        response = client.get(f"/api/v1/runs/{execution.id}")
+        assert response.status_code == 200, response.text
+        inference = response.json()["execution"]["model_inference"]
+        assert inference["id"] == history.id
+        assert inference["summary"] == "Saved inference"
 
 
 def test_experiment_batch_increments_for_each_round(session):
@@ -939,21 +817,19 @@ def test_instrument_upload_service_auto_completes_round_when_all_data_ready(sess
     session.refresh(schedule)
     session.refresh(execution)
     observation = schedule_to_dict(execution.feedback_observation)
-    executions = SchedulerService(session).list_executions(schedule_id=execution.schedule_id, limit=5)
-    next_execution = executions[0]
-    next_payload = schedule_to_dict(next_execution.dispatch_payload)
-
     assert execution.status == "success"
-    assert schedule.awaiting_feedback is True
-    assert observation["hardness_gpa"] == 14.3
+    assert schedule.awaiting_feedback is False
     assert observation["xrd_phase"] == "bcc"
     assert observation["hardness_gpa"] == 14.3
     assert observation["workflow_progress"]["is_complete"] is True
-    assert observation["auto_dispatch"]["triggered"] is True
+    assert "auto_dispatch" not in observation
+    [next_execution], _ = service.dispatch_due_schedules(now=schedule.next_run_at)
+    next_payload = schedule_to_dict(next_execution.dispatch_payload)
+    assert schedule.awaiting_feedback is True
     assert next_execution.status == "awaiting_feedback"
     assert next_payload["experiment_round_index"] == 2
     assert next_payload["experiment_batch_id"].endswith("-R02")
-    assert next_payload["mat_model_candidate_rank"] >= 1
+    assert next_payload["ti_at"] == 22
 
 
 def test_xrd_upload_can_parse_raw_xy_files(session, tmp_path):
@@ -1109,7 +985,7 @@ def test_xrd_upload_can_read_raw_files_from_directory(session, tmp_path):
     assert result.observation["xrd_high_angle_file"].endswith("60-007-0000_exported.xy")
 
 
-def test_instrument_upload_api_auto_completes_round(database):
+def test_instrument_upload_api_auto_completes_round(database, monkeypatch):
     app = create_app(
         Settings(
             database_url=f"sqlite:///{(database.engine.url.database)}",
@@ -1181,6 +1057,15 @@ def test_instrument_upload_api_auto_completes_round(database):
         assert final_response is not None
         assert final_response.json()["round_completed"] is True
 
+        assert "auto_dispatch" not in final_response.json()["observation"]
+        schedule = client.get(f"/api/v1/schedules/{created.json()['id']}")
+        assert schedule.status_code == 200
+        due = datetime.fromisoformat(schedule.json()["next_run_at"])
+        monkeypatch.setattr("app.services.scheduler.utcnow", lambda: due)
+        second_tick = client.post("/api/v1/engine/tick")
+        assert second_tick.status_code == 200
+        assert second_tick.json()["dispatched_count"] == 1
+
         executions = client.get("/api/v1/executions?limit=5")
         payload = executions.json()
         latest = next(item for item in payload if item["status"] == "awaiting_feedback")
@@ -1188,13 +1073,18 @@ def test_instrument_upload_api_auto_completes_round(database):
         observation = closed["feedback_observation"]
         assert observation["xrd_phase"] == "bcc"
         assert observation["hardness_gpa"] == 13.7
-        assert observation["auto_dispatch"]["triggered"] is True
+        assert latest["id"] == second_tick.json()["executions"][0]["id"]
         assert latest["status"] == "awaiting_feedback"
         assert latest["dispatch_payload"]["experiment_round_index"] == 2
         assert closed["status"] == "success"
 
 
-def test_edge_context_and_data_package_api(database):
+def test_edge_context_and_data_package_api(database, monkeypatch):
+    def no_live_record(self, *, record_id, standard_ref):
+        assert standard_ref["record_id"] == "devdata-001"
+        return None
+
+    monkeypatch.setattr(ManageDbClient, "fetch_development_data", no_live_record)
     app = create_app(
         Settings(
             database_url=f"sqlite:///{(database.engine.url.database)}",
@@ -1233,6 +1123,8 @@ def test_edge_context_and_data_package_api(database):
         )
         assert context_response.status_code == 200
         context = context_response.json()[0]
+        initial_context = context["run_context"]
+        assert initial_context["run_id"] == run_id and initial_context["package_count"] == 0
         sample_plan_response = client.get(f"/api/v1/executions/{run_id}/sample-plan")
         assert sample_plan_response.status_code == 200
         sample_plan = sample_plan_response.json()
@@ -1271,20 +1163,28 @@ def test_edge_context_and_data_package_api(database):
         body = package_response.json()
         assert body["data_package"]["instrument_code"] == "xrd"
         assert body["data_package"]["validation_status"] == "validated"
-        assert body["data_package"]["raw_files"] == {}
-        assert body["data_package"]["metadata"]["mode"] == "reference_only"
-        assert "experiment_name" not in body["data_package"]["metadata"]
-        assert body["data_package"]["result_data"]["xrd_phase"] == "bcc"
-        assert body["data_package"]["standard_data_ref"]["record_id"] == "devdata-001"
-        assert "record" not in body["data_package"]["standard_data_ref"]
         assert body["round_completed"] is False
-        assert body["execution"]["feedback_observation"]["xrd_phase"] == "bcc"
+        assert body["execution"]["id"] == run_id
+        latest_context = client.get(f"/api/v1/executions/{run_id}/edge-context?instrument_code=xrd").json()[0]["run_context"]
+        assert latest_context["revision"] == body["context_revision"] > initial_context["revision"]
+        assert latest_context["packages"][0]["id"] == body["data_package"]["id"]
+        frozen = client.get(f"/api/v1/executions/{run_id}/context", params={"package_id": body["data_package"]["id"]})
+        assert frozen.json() == initial_context
 
         run_response = client.get(f"/api/v1/runs/{run_id}")
         assert run_response.status_code == 200
         run_body = run_response.json()
         assert run_body["campaign"]["id"] == context["campaign_id"]
         assert len(run_body["data_packages"]) == 1
+        package = run_body["data_packages"][0]
+        assert package["id"] == body["data_package"]["id"]
+        assert package["raw_files"] == {}
+        assert package["metadata"]["mode"] == "reference_only"
+        assert "experiment_name" not in package["metadata"]
+        assert package["result_data"]["xrd_phase"] == "bcc"
+        assert package["standard_data_ref"]["record_id"] == "devdata-001"
+        assert "record" not in package["standard_data_ref"]
+        assert run_body["execution"]["feedback_observation"]["xrd_phase"] == "bcc"
         event_types = [item["event_type"] for item in run_body["events"]]
         assert "data.uploaded" in event_types
         assert "data.validated" in event_types
@@ -1314,7 +1214,7 @@ def test_data_package_ingest_reads_live_manage_db_payload(database, monkeypatch)
             base_url="http://manage-db.local",
         )
 
-    monkeypatch.setattr(ClosedLoopService, "_fetch_live_manage_db_record", fake_fetch)
+    monkeypatch.setattr(ManageDbClient, "fetch_development_data", fake_fetch)
 
     with TestClient(app) as client:
         created = client.post(
@@ -1370,20 +1270,27 @@ def test_data_package_ingest_reads_live_manage_db_payload(database, monkeypatch)
         )
         assert package_response.status_code == 200
         body = package_response.json()
-        assert body["data_package"]["metadata"]["mode"] == "manage_db_live"
-        assert body["data_package"]["metadata"]["template_name"] == "live-xrd-template"
-        assert body["data_package"]["result_data"]["xrd_phase"] == "bcc"
-        assert body["data_package"]["standard_data_ref"]["lookup_url"].endswith(
+        assert body["data_package"]["manage_db_record_id"] == "devdata-live-001"
+        run_response = client.get(f"/api/v1/runs/{run_id}")
+        assert run_response.status_code == 200
+        run = run_response.json()
+        assert len(run["data_packages"]) == 1
+        package = run["data_packages"][0]
+        assert package["id"] == body["data_package"]["id"]
+        assert package["metadata"]["mode"] == "manage_db_live"
+        assert package["metadata"]["template_name"] == "live-xrd-template"
+        assert package["result_data"]["xrd_phase"] == "bcc"
+        assert package["standard_data_ref"]["lookup_url"].endswith(
             "/api/development-data/devdata-live-001"
         )
-        assert body["data_package"]["scheduler_observation"]["xrd_phase"] == "bcc"
-        assert body["execution"]["feedback_observation"]["xrd_phase"] == "bcc"
+        assert package["scheduler_observation"]["xrd_phase"] == "bcc"
+        assert run["execution"]["feedback_observation"]["xrd_phase"] == "bcc"
 
 
 def test_build_run_view_refreshes_manage_db_snapshot(session, monkeypatch):
     service = SchedulerService(session)
     now = utcnow()
-    schedule = service.create_schedule(
+    service.create_schedule(
         ScheduleCreate(
             name="refresh-live-run",
             target="materials/sputter-cluster-15",
@@ -1415,8 +1322,8 @@ def test_build_run_view_refreshes_manage_db_snapshot(session, monkeypatch):
             base_url="http://manage-db.local",
         )
 
-    monkeypatch.setattr(ClosedLoopService, "_fetch_live_manage_db_record", stale_fetch)
-    ingest_service.ingest_data_package(
+    monkeypatch.setattr(ManageDbClient, "fetch_development_data", stale_fetch)
+    ingested = ingest_service.ingest_data_package(
         DataPackageCreate(
             run_id=execution.id,
             task_id=execution.schedule_id,
@@ -1436,6 +1343,8 @@ def test_build_run_view_refreshes_manage_db_snapshot(session, monkeypatch):
         now=now + timedelta(minutes=1),
     )
 
+    assert json.loads(ingested.data_package.result_data_json)["xrd_phase"] == "bcc"
+
     def refreshed_fetch(self, *, record_id, standard_ref):
         return ManageDbRecord(
             record_id=str(record_id),
@@ -1444,268 +1353,51 @@ def test_build_run_view_refreshes_manage_db_snapshot(session, monkeypatch):
             base_url="http://manage-db.local",
         )
 
-    monkeypatch.setattr(ClosedLoopService, "_fetch_live_manage_db_record", refreshed_fetch)
+    monkeypatch.setattr(ManageDbClient, "fetch_development_data", refreshed_fetch)
     _, _, data_packages, _, _ = ClosedLoopService(session).build_run_view(execution.id)
-    assert data_packages[0].result_data_json == '{"review_status":"approved","xrd_phase":"hcp"}'
-    assert data_packages[0].metadata_json.find('"mode":"manage_db_live"') != -1
+    assert json.loads(data_packages[0].result_data_json) == {"review_status": "approved", "xrd_phase": "hcp"}
+    assert json.loads(data_packages[0].metadata_json)["mode"] == "manage_db_live"
 
 
-def test_online_refresh_rebuilds_mat_model_candidates_after_closed_loop_success(session, monkeypatch):
-    settings = Settings(
-        database_url=str(session.get_bind().url),
-        scheduler_enabled=False,
-        auto_create_schema=False,
-        mat_model_online_refresh_enabled=True,
-    )
-    monkeypatch.setattr("app.services.mat_model_service.get_settings", lambda: settings)
+def test_manage_db_raw_parser_extracts_structured_batch_data(tmp_path):
+    from openpyxl import Workbook
 
-    mat_model = MatModelService(settings)
-    base_artifacts = mat_model.base_artifacts()
+    # Give each grid a distinct centre so taking the first cell cannot pass.
+    def write_grid(path, sheets):
+        workbook = Workbook(write_only=True)
+        for name, (background, centre) in sheets.items():
+            sheet = workbook.create_sheet(name)
+            for row in range(13):
+                sheet.append([centre if row == col == 6 else background for col in range(13)])
+        workbook.save(path)
 
-    service = SchedulerService(session)
-    now = utcnow()
-    schedule = service.create_schedule(
-        ScheduleCreate(
-            name="tizrnbv-online-refresh",
-            target="materials/sputter-cluster-16",
-            base_interval_seconds=1800,
-            min_interval_seconds=300,
-            max_interval_seconds=7200,
-            payload={
-                "material_system": "Ti-Zr-Nb-V quaternary thin film",
-                "sample_batch": "TZNV-ONLINE-01",
-                "ti_at": 25,
-                "zr_at": 25,
-                "nb_at": 30,
-                "v_at": 20,
-                "target_hardness_gpa": 14.0,
-            },
-        ),
-        now=now,
-    )
-
-    execution = service.dispatch_due_schedules(now=now)[0][0]
-    FeedbackService(session).submit_feedback(
-        execution.id,
-        FeedbackCreate(
-            outcome="success",
-            quality_score=0.95,
-            latency_ms=2000,
-            observation={
-                "deposition_sample_id": "TZNV-ONLINE-01-R01",
-                "sputter_run_id": "SPT-20260327-01",
-                "xrd_phase": "bcc",
-                "hardness_gpa": 14.2,
-                "measured_composition_at_percent": {
-                    "ti_at": 24.8,
-                    "zr_at": 25.1,
-                    "nb_at": 30.2,
-                    "v_at": 19.9,
-                },
-            },
-        ),
-        now=now + timedelta(minutes=5),
-    )
-
-    refresh_result = mat_model.refresh_candidates_from_closed_loop(session)
-    refreshed_artifacts = mat_model.artifacts()
-    candidate = mat_model.pick_next_candidate(
-        used_payloads=[
-            schedule_to_dict(schedule.payload),
-            schedule_to_dict(execution.dispatch_payload),
-        ],
-        preferred_rank=2,
-    )
-    assert candidate is not None
-    next_payload = mat_model.build_schedule_payload(
-        base_payload=schedule_to_dict(schedule.payload),
-        candidate=candidate,
-    )
-
-    assert refresh_result is not None
-    assert refreshed_artifacts.output_dir != base_artifacts.output_dir
-    assert refreshed_artifacts.summary["online_refresh"]["applied"] is True
-    assert refreshed_artifacts.summary["online_refresh"]["closed_loop_sample_count"] == 1
-    assert refreshed_artifacts.summary["n_training_rows"] == (
-        base_artifacts.summary["n_training_rows"] + 1
-    )
-    assert next_payload["next_action"] == "run_mat_model_candidate"
-    assert next_payload["mat_model_online_refresh_applied"] is True
-    assert next_payload["mat_model_online_refresh_sample_count"] == 1
-    assert next_payload["input_dataset_path"].endswith("online_refresh_training_data.csv")
-    assert next_payload["model_version"].endswith("+online")
-
-
-def test_feedback_service_calls_online_refresh_hook_when_enabled(session, monkeypatch):
-    settings = Settings(
-        database_url=str(session.get_bind().url),
-        scheduler_enabled=False,
-        auto_create_schema=False,
-        mat_model_online_refresh_enabled=True,
-    )
-    monkeypatch.setattr("app.services.mat_model_service.get_settings", lambda: settings)
-
-    calls = {"count": 0}
-
-    def fake_refresh(self, current_session):
-        assert current_session is session
-        calls["count"] += 1
-        return None
-
-    monkeypatch.setattr(MatModelService, "refresh_candidates_from_closed_loop", fake_refresh)
-
-    service = SchedulerService(session)
-    now = utcnow()
-    schedule = service.create_schedule(
-        ScheduleCreate(
-            name="tizrnbv-online-refresh-hook",
-            target="materials/sputter-cluster-17",
-            base_interval_seconds=1800,
-            min_interval_seconds=300,
-            max_interval_seconds=7200,
-            payload={
-                "sample_batch": "TZNV-ONLINE-HOOK",
-                "ti_at": 25,
-                "zr_at": 25,
-                "nb_at": 30,
-                "v_at": 20,
-                "target_hardness_gpa": 14.0,
-            },
-        ),
-        now=now,
-    )
-
-    execution = service.dispatch_due_schedules(now=now)[0][0]
-    FeedbackService(session).submit_feedback(
-        execution.id,
-        FeedbackCreate(
-            outcome="success",
-            quality_score=0.95,
-            latency_ms=1800,
-            observation={
-                "deposition_sample_id": "TZNV-ONLINE-HOOK-R01",
-                "sputter_run_id": "SPT-20260327-02",
-                "xrd_phase": "bcc",
-                "hardness_gpa": 13.9,
-                "measured_composition_at_percent": {
-                    "ti_at": 24.9,
-                    "zr_at": 25.0,
-                    "nb_at": 30.1,
-                    "v_at": 20.0,
-                },
-            },
-        ),
-        now=now + timedelta(minutes=5),
-    )
-
-    assert calls["count"] == 1
-
-
-def test_manage_db_records_are_merged_into_training_rows():
-    service = MatModelService()
-    sample_id = "MID.CN10248.0009.S.20231017102430/0021.FARW"
-    records = [
-        ManageDbRecord(
-            record_id="xrd-1",
-            payload={
-                "template_name": "高通量X射线衍射表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {"xrd_phase": "bcc"},
-            },
-            source_url="http://manage-db/api/development-data/xrd-1",
-        ),
-        ManageDbRecord(
-            record_id="eds-1",
-            payload={
-                "template_name": "高通量EDS表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {
-                    "measured_composition_at_percent": {
-                        "ti_at": 24.8,
-                        "zr_at": 25.1,
-                        "nb_at": 30.2,
-                        "v_at": 19.9,
-                    }
-                },
-            },
-            source_url="http://manage-db/api/development-data/eds-1",
-        ),
-        ManageDbRecord(
-            record_id="ni-1",
-            payload={
-                "template_name": "高通量纳米压痕表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {"hardness_gpa": 13.85},
-            },
-            source_url="http://manage-db/api/development-data/ni-1",
-        ),
-    ]
-
-    frame, summary = service._manage_db_training_frame_from_records(records, filters={})
-
-    assert summary["parsed_record_count"] == 3
-    assert summary["training_row_count"] == 1
-    row = frame.iloc[0].to_dict()
-    assert row["sample_id"] == sample_id
-    assert row["phase"] == "bcc"
-    assert row["source"] == "manage_db_sync"
-    assert row["hardness_gpa"] == pytest.approx(13.85)
-    assert row["Ti"] == pytest.approx(24.8)
-    assert row["Zr"] == pytest.approx(25.1)
-    assert row["Nb"] == pytest.approx(30.2)
-    assert row["V"] == pytest.approx(19.9)
-
-
-def test_manage_db_raw_parser_extracts_structured_batch_data():
-    base = Path(__file__).resolve().parents[3] / "remote_trans" / "data"
+    eds = tmp_path / "Ti-Zr-Nb-V成分数据.xlsx"
+    xrd = tmp_path / "Ti-Zr-Nb-V结构数据.xlsx"
+    nano = tmp_path / "Ti-Zr-Nb-V纳米压痕数据.txt"
+    write_grid(eds, {"Ti": (25, 21.578422), "Zr": (25, 28.421578), "Nb": (25, 30), "V": (25, 20)})
+    write_grid(xrd, {"结构": ("FCC", "BCC")})
+    hardness = np.full((13, 13), 4500.0)
+    hardness[0, 0] = hardness[-1, -1] = np.nan
+    hardness[6, 6] = 6131.91
+    np.savetxt(nano, hardness, fmt="%.3f", delimiter="\t")
 
     class LocalClient:
         def download_bytes(self, resource, *, base_url=None, retry_on_unauthorized=True):
             return Path(resource).read_bytes()
 
     parser = ManageDbRawParser(client=LocalClient())
-    records = [
-        (
-            "eds",
-            ManageDbRecord(
-                record_id="eds-batch",
-                payload={
-                    "原始文件": {
-                        "原始数据文件": str(base / "EDS" / "eds_test" / "Ti-Zr-Nb-V成分数据.xlsx")
-                    }
-                },
-                source_url="local://eds",
-            ),
-        ),
-        (
-            "xrd",
-            ManageDbRecord(
-                record_id="xrd-batch",
-                payload={
-                    "原始文件": {
-                        "原始数据文件": str(base / "XRD" / "xrd-test" / "Ti-Zr-Nb-V结构数据.xlsx")
-                    }
-                },
-                source_url="local://xrd",
-            ),
-        ),
-        (
-            "nanoindentation",
-            ManageDbRecord(
-                record_id="nano-batch",
-                payload={
-                    "原始文件": {
-                        "原始数据文件": str(base / "NANO" / "纳米压痕_test" / "Ti-Zr-Nb-V纳米压痕数据.txt")
-                    }
-                },
-                source_url="local://nano",
-            ),
-        ),
-    ]
 
-    parsed_eds = parser.parse_record(records[0][1], instrument_code="eds", sample_id="TZNV-TEST-R01-S01")
-    parsed_xrd = parser.parse_record(records[1][1], instrument_code="xrd", sample_id="TZNV-TEST-R01-S01")
-    parsed_nano = parser.parse_record(records[2][1], instrument_code="nanoindentation", sample_id="TZNV-TEST-R01-S01")
+    def parse_batch(instrument, path):
+        record = ManageDbRecord(
+            record_id=f"{instrument}-batch",
+            payload={"原始文件": {"原始数据文件": str(path)}},
+            source_url=f"local://{instrument}",
+        )
+        return parser.parse_record(record, instrument_code=instrument, sample_id="TZNV-TEST-R01-S01")
+
+    parsed_eds = parse_batch("eds", eds)
+    parsed_xrd = parse_batch("xrd", xrd)
+    parsed_nano = parse_batch("nanoindentation", nano)
 
     assert parsed_eds is not None
     assert len(parsed_eds.sample_rows) == 169
@@ -1718,347 +1410,6 @@ def test_manage_db_raw_parser_extracts_structured_batch_data():
     assert parsed_nano is not None
     assert len(parsed_nano.sample_rows) == 167
     assert parsed_nano.summary_observation["hardness_gpa"] == pytest.approx(6.13191)
-
-
-def test_manage_db_batch_records_expand_into_training_rows(monkeypatch):
-    base = Path(__file__).resolve().parents[3] / "remote_trans" / "data"
-    batch_sample_id = "TZNV-TEST-R01-S01"
-    service = MatModelService()
-
-    def fake_download_bytes(self, resource, *, base_url=None, retry_on_unauthorized=True):
-        return Path(resource).read_bytes()
-
-    monkeypatch.setattr(ManageDbClient, "download_bytes", fake_download_bytes)
-
-    records = [
-        ManageDbRecord(
-            record_id="xrd-batch",
-            payload={
-                "template_name": "高通量X射线衍射表征",
-                "origin_post_data": {"关联样品MGID": [batch_sample_id]},
-                "原始文件": {
-                    "原始数据文件": str(base / "XRD" / "xrd-test" / "Ti-Zr-Nb-V结构数据.xlsx")
-                },
-            },
-            source_url="local://xrd",
-        ),
-        ManageDbRecord(
-            record_id="eds-batch",
-            payload={
-                "template_name": "EDS实验数据",
-                "origin_post_data": {"关联样品MGID": [batch_sample_id]},
-                "原始文件": {
-                    "原始数据文件": str(base / "EDS" / "eds_test" / "Ti-Zr-Nb-V成分数据.xlsx")
-                },
-            },
-            source_url="local://eds",
-        ),
-        ManageDbRecord(
-            record_id="nano-batch",
-            payload={
-                "template_name": "高通量纳米压痕表征",
-                "origin_post_data": {"关联样品MGID": [batch_sample_id]},
-                "原始文件": {
-                    "原始数据文件": str(base / "NANO" / "纳米压痕_test" / "Ti-Zr-Nb-V纳米压痕数据.txt")
-                },
-            },
-            source_url="local://nano",
-        ),
-    ]
-
-    frame, summary = service._manage_db_training_frame_from_records(records, filters={})
-
-    assert summary["parsed_record_count"] == 3
-    assert summary["training_row_count"] == 167
-
-    center_row = frame.loc[frame["sample_id"] == f"{batch_sample_id}-R07C07"].iloc[0].to_dict()
-    assert center_row["phase"] == "bcc"
-    assert center_row["hardness_gpa"] == pytest.approx(6.13191)
-    assert center_row["Ti"] == pytest.approx(21.578422)
-    assert center_row["Zr"] == pytest.approx(16.283716)
-    assert center_row["Nb"] == pytest.approx(29.87013)
-    assert center_row["V"] == pytest.approx(32.267732)
-
-
-def test_manage_db_sync_refreshes_overlay_before_inference(session, monkeypatch):
-    settings = Settings(
-        database_url=str(session.get_bind().url),
-        scheduler_enabled=False,
-        auto_create_schema=False,
-        mat_model_online_refresh_enabled=False,
-        mat_model_manage_db_sync_enabled=True,
-        manage_db_base_url="http://127.0.0.1:8000",
-        manage_db_username="codex",
-        manage_db_password="secret",
-    )
-    sample_id = "MID.CN10248.0009.S.20231017102430/0021.FARW"
-    records = [
-        ManageDbRecord(
-            record_id="xrd-2",
-            payload={
-                "template_name": "高通量X射线衍射表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {"xrd_phase": "bcc"},
-            },
-            source_url="http://manage-db/api/development-data/xrd-2",
-        ),
-        ManageDbRecord(
-            record_id="eds-2",
-            payload={
-                "template_name": "高通量EDS表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {
-                    "measured_composition_at_percent": {
-                        "ti_at": 25.0,
-                        "zr_at": 24.7,
-                        "nb_at": 30.4,
-                        "v_at": 19.9,
-                    }
-                },
-            },
-            source_url="http://manage-db/api/development-data/eds-2",
-        ),
-        ManageDbRecord(
-            record_id="ni-2",
-            payload={
-                "template_name": "高通量纳米压痕表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {"hardness_gpa": 14.05},
-            },
-            source_url="http://manage-db/api/development-data/ni-2",
-        ),
-    ]
-
-    def fake_search(self, **kwargs):
-        assert kwargs["template_type"] == "source"
-        return ManageDbSearchResult(total=len(records), items=records)
-
-    monkeypatch.setattr(
-        "app.services.manage_db_client.ManageDbClient.search_development_data",
-        fake_search,
-    )
-
-    service = MatModelService(settings)
-    base_artifacts = service.base_artifacts()
-    refresh_result = service.refresh_candidates_from_closed_loop(session)
-    refreshed_artifacts = service.artifacts()
-
-    assert refresh_result is not None
-    assert refresh_result.manage_db_training_row_count == 1
-    assert refresh_result.manage_db_downloaded_record_count == 3
-    assert refreshed_artifacts.output_dir != base_artifacts.output_dir
-    assert refreshed_artifacts.summary["online_refresh"]["closed_loop_sample_count"] == 0
-    assert (
-        refreshed_artifacts.summary["online_refresh"]["manage_db_sync"]["training_row_count"]
-        == 1
-    )
-    assert (
-        refreshed_artifacts.summary["online_refresh"]["manage_db_sync"][
-            "downloaded_record_count"
-        ]
-        == 3
-    )
-
-
-def test_linked_manage_db_record_ids_drive_exact_refresh(session, monkeypatch):
-    settings = Settings(
-        database_url=str(session.get_bind().url),
-        scheduler_enabled=False,
-        auto_create_schema=False,
-        mat_model_online_refresh_enabled=False,
-        mat_model_manage_db_sync_enabled=True,
-        manage_db_base_url="http://127.0.0.1:8000",
-        manage_db_username="codex",
-        manage_db_password="secret",
-    )
-    service = SchedulerService(session)
-    now = utcnow()
-    schedule = service.create_schedule(
-        ScheduleCreate(
-            name="linked-manage-db-refresh",
-            target="materials/sputter-cluster-18",
-            base_interval_seconds=1800,
-            min_interval_seconds=300,
-            max_interval_seconds=7200,
-            payload={
-                "sample_batch": "TZNV-LINKED-01",
-                "deposition_chamber": "Sputter-Cluster-18",
-                "xrd_component_id": "xrd-lab-18",
-                "eds_component_id": "eds-lab-18",
-                "nanoindentation_component_id": "nanoindentation-lab-18",
-                "ti_at": 25,
-                "zr_at": 25,
-                "nb_at": 30,
-                "v_at": 20,
-                "target_hardness_gpa": 14.0,
-            },
-        ),
-        now=now,
-    )
-    execution = service.dispatch_due_schedules(now=now)[0][0]
-    dispatch_payload = schedule_to_dict(execution.dispatch_payload)
-    batch_id = dispatch_payload["experiment_batch_id"]
-    sample_id = dispatch_payload["sample_id"]
-    components = dispatch_payload["instrument_components"]
-
-    closed_loop = ClosedLoopService(session)
-    closed_loop.ingest_data_package(
-        DataPackageCreate(
-            run_id=execution.id,
-            task_id=execution.schedule_id,
-            experiment_batch_id=batch_id,
-            instrument_code="magnetron_sputtering",
-            instrument_id=components["magnetron_sputtering"]["component_id"],
-            component_id=components["magnetron_sputtering"]["component_id"],
-            sample_id=sample_id,
-            validation_status="validated",
-            scheduler_observation={
-                "deposition_sample_id": sample_id,
-                "sputter_run_id": "SPT-20260329-01",
-            },
-        ),
-        now=now + timedelta(minutes=1),
-    )
-    closed_loop.ingest_data_package(
-        DataPackageCreate(
-            run_id=execution.id,
-            task_id=execution.schedule_id,
-            experiment_batch_id=batch_id,
-            instrument_code="xrd",
-            instrument_id=components["xrd"]["component_id"],
-            component_id=components["xrd"]["component_id"],
-            sample_id=sample_id,
-            validation_status="validated",
-            manage_db_record_id="linked-xrd-001",
-            standard_data_ref={
-                "system": "manage_db",
-                "base_url": "http://manage-db.local",
-                "record_id": "linked-xrd-001",
-            },
-            scheduler_observation={"xrd_phase": "bcc"},
-        ),
-        now=now + timedelta(minutes=2),
-    )
-    closed_loop.ingest_data_package(
-        DataPackageCreate(
-            run_id=execution.id,
-            task_id=execution.schedule_id,
-            experiment_batch_id=batch_id,
-            instrument_code="eds",
-            instrument_id=components["eds"]["component_id"],
-            component_id=components["eds"]["component_id"],
-            sample_id=sample_id,
-            validation_status="validated",
-            manage_db_record_id="linked-eds-001",
-            standard_data_ref={
-                "system": "manage_db",
-                "base_url": "http://manage-db.local",
-                "record_id": "linked-eds-001",
-            },
-            scheduler_observation={
-                "measured_composition_at_percent": {
-                    "ti_at": 24.9,
-                    "zr_at": 25.1,
-                    "nb_at": 30.0,
-                    "v_at": 20.0,
-                }
-            },
-        ),
-        now=now + timedelta(minutes=3),
-    )
-    closed_loop.ingest_data_package(
-        DataPackageCreate(
-            run_id=execution.id,
-            task_id=execution.schedule_id,
-            experiment_batch_id=batch_id,
-            instrument_code="nanoindentation",
-            instrument_id=components["nanoindentation"]["component_id"],
-            component_id=components["nanoindentation"]["component_id"],
-            sample_id=sample_id,
-            validation_status="validated",
-            manage_db_record_id="linked-ni-001",
-            standard_data_ref={
-                "system": "manage_db",
-                "base_url": "http://manage-db.local",
-                "record_id": "linked-ni-001",
-            },
-            scheduler_observation={"hardness_gpa": 14.25},
-        ),
-        now=now + timedelta(minutes=4),
-    )
-
-    session.refresh(execution)
-    assert execution.status == "success"
-
-    fetched_records = {
-        "linked-xrd-001": ManageDbRecord(
-            record_id="linked-xrd-001",
-            payload={
-                "template_name": "高通量X射线衍射表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {"xrd_phase": "bcc"},
-            },
-            source_url="http://manage-db/api/development-data/linked-xrd-001",
-        ),
-        "linked-eds-001": ManageDbRecord(
-            record_id="linked-eds-001",
-            payload={
-                "template_name": "高通量EDS表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {
-                    "measured_composition_at_percent": {
-                        "ti_at": 24.9,
-                        "zr_at": 25.1,
-                        "nb_at": 30.0,
-                        "v_at": 20.0,
-                    }
-                },
-            },
-            source_url="http://manage-db/api/development-data/linked-eds-001",
-        ),
-        "linked-ni-001": ManageDbRecord(
-            record_id="linked-ni-001",
-            payload={
-                "template_name": "高通量纳米压痕表征",
-                "origin_post_data": {"关联样品MGID": [sample_id]},
-                "scheduler_observation": {"hardness_gpa": 14.25},
-            },
-            source_url="http://manage-db/api/development-data/linked-ni-001",
-        ),
-    }
-
-    def fake_fetch(self, *, record_id, standard_ref):
-        assert standard_ref["record_id"] == record_id
-        return fetched_records[str(record_id)]
-
-    def fake_search(self, **kwargs):
-        return ManageDbSearchResult(total=0, items=[])
-
-    monkeypatch.setattr(
-        "app.services.manage_db_client.ManageDbClient.fetch_development_data",
-        fake_fetch,
-    )
-    monkeypatch.setattr(
-        "app.services.manage_db_client.ManageDbClient.search_development_data",
-        fake_search,
-    )
-
-    mat_model = MatModelService(settings)
-    refresh_result = mat_model.refresh_candidates_from_closed_loop(session)
-    refreshed_artifacts = mat_model.artifacts()
-    linked_sync = refreshed_artifacts.summary["online_refresh"]["manage_db_sync"][
-        "linked_record_sync"
-    ]
-    search_sync = refreshed_artifacts.summary["online_refresh"]["manage_db_sync"]["search_sync"]
-
-    assert refresh_result is not None
-    assert refresh_result.manage_db_training_row_count == 1
-    assert refresh_result.manage_db_downloaded_record_count == 3
-    assert linked_sync["fetched_record_count"] == 3
-    assert linked_sync["training_row_count"] == 1
-    assert linked_sync["resolved_execution_count"] == 1
-    assert search_sync["downloaded_record_count"] == 0
-    assert refreshed_artifacts.summary["online_refresh"]["closed_loop_sample_count"] == 1
 
 
 def schedule_to_dict(raw: str):

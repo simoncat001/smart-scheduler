@@ -12,7 +12,7 @@ from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.exc import IntegrityError
 
-from app.database import Base, Database
+from app.database import Database
 from app.models import Execution, Schedule, utcnow
 from app.schemas import ScheduleCreate
 from app.services.exceptions import ConflictError
@@ -266,11 +266,11 @@ def test_initializer_rejects_sqlite_before_writing_tables(db):
 
 def test_default_template_preserves_current_node_positions():
     template = importlib.import_module("app.workflows.templates").default_materials_graph()
-    assert len(template.nodes) == 6
+    assert len(template.nodes) == 5
     assert template.positions["xrd"].x == 576
     assert template.positions["eds"].y == 320
     assert template.positions["nanoindentation"].y == 460
-    assert template.decision_node_id == "model_inference"
+    assert template.positions["gate"].x == 1042
 
 
 def test_invalid_message_and_nonfinite_positions_are_rejected():
@@ -331,18 +331,38 @@ def test_optional_output_cannot_feed_required_input_without_default():
     definitions.validate_graph(schemas.WorkflowGraph.model_validate(data), resources(models))
 
 
-def test_published_template_has_parallel_dependencies_after_explicit_configuration():
-    schemas, definitions, models = workflow_modules()
+def test_materials_template_has_parallel_dependencies_and_ends_at_the_join():
+    _, definitions, _ = workflow_modules()
     graph = importlib.import_module("app.workflows.templates").default_materials_graph()
-    with pytest.raises(ValueError, match="pinned model"):
-        definitions.validate_graph(graph, {})
-    data = graph.model_dump(mode="json", by_alias=True)
-    data["nodes"][-1]["config"]["model_version"] = "test-model-sha256"
-    configured = schemas.WorkflowGraph.model_validate(data)
-    definitions.validate_graph(configured)
+    definitions.validate_graph(graph)
     for node_id in ("xrd", "eds", "nanoindentation"):
-        assert {edge.source for edge in configured.edges if edge.target == node_id} == {"magnetron_sputtering"}
-    assert {edge.source for edge in configured.edges if edge.target == "gate"} == {"xrd", "eds", "nanoindentation"}
+        assert {edge.source for edge in graph.edges if edge.target == node_id} == {"magnetron_sputtering"}
+    assert {edge.source for edge in graph.edges if edge.target == "gate"} == {"xrd", "eds", "nanoindentation"}
+    assert {node.id for node in graph.nodes} - {edge.source for edge in graph.edges} == {"gate"}
+    assert graph.decision_node_id is None
+
+
+@pytest.mark.parametrize("legacy_node,legacy_decision", [(True, False), (False, True), (True, True)])
+def test_publish_rejects_retired_model_features_in_readable_drafts(db, legacy_node, legacy_decision):
+    schemas, definitions, models = workflow_modules()
+    data = graph_data()
+    if legacy_node:
+        data["nodes"].append({
+            "id": "predict", "type": "model_inference", "label": "Historical prediction",
+            "config": {"model_id": "mat-materials", "model_version": "historical"},
+            "executor": {"kind": "compute", "gateway_id": "model-worker", "adapter_id": "kafka_gateway"},
+        })
+    if legacy_decision:
+        data["decision_node_id"] = "predict"
+    graph = schemas.WorkflowGraph.model_validate(data)
+    db.create_schema()
+    with db.session_factory() as session:
+        service = definitions.DefinitionService(session)
+        draft = service.create("Historical draft", graph)
+        assert schemas.WorkflowGraph.model_validate_json(draft.draft_graph_json) == graph
+        with pytest.raises(ValueError, match="外部模型推理.*已停用"):
+            service.publish(draft.id, draft.revision)
+        assert list(session.scalars(select(models.WorkflowVersion))) == []
 
 
 def test_invalid_publication_does_not_write_a_version(db):
@@ -381,10 +401,14 @@ def test_legacy_resource_identifier_is_ignored_by_lightweight_validation():
     definitions.validate_graph(schemas.WorkflowGraph.model_validate(graph_data()), {})
 
 
-def test_initializer_no_longer_creates_resource_control_tables():
+def test_planning_tables_are_separate_from_core_workflow_tables():
     _, _, models = workflow_modules()
     assert not {"workflow_device_resources", "workflow_resource_reservations"} & {
         table.name for table in models.WORKFLOW_TABLES
+    }
+    assert {"workflow_device_resources", "workflow_resource_reservations", "workflow_planning_queue",
+            "workflow_planning_routes", "workflow_planning_decisions"} == {
+        table.name for table in models.PLANNING_TABLES
     }
 
 

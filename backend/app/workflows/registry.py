@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Literal
+from typing import Annotated, Literal
 
 import networkx as nx
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
-from pydantic import Field, JsonValue, ValidationError as ConfigError
+from pydantic import Field, JsonValue, StringConstraints, ValidationError as ConfigError
 
 from app.workflows.schemas import Identifier, NodeDefinition, Schema, StrictModel
 
@@ -27,18 +27,19 @@ class UploadConfig(StrictModel):
     component_id: str | None = Field(default=None, min_length=1, max_length=255)
 
 
+class CollectConfig(UploadConfig):
+    source_kind: Literal["artifact", "manage_db"]
+    source_id: Identifier
+
+
 class ParseConfig(StrictModel):
-    parser_id: Literal["manage_db"]
-
-
-class ModelConfig(StrictModel):
-    model_id: str = Field(min_length=1, max_length=120)
-    model_version: str = Field(min_length=1, max_length=120)
-    next_round_delay_seconds: int = Field(default=3600, ge=1, le=604800)
+    parser_id: Literal["manage_db", "ellipsometer"]
+    auto_retry: bool = Field(default=False, title="解析明确失败时自动重试")
 
 
 class ConditionConfig(StrictModel):
     field: Identifier
+    value_path: str | None = Field(default=None, max_length=256, description="输入对象内的数值路径，如 metrics.hardness_gpa")
     operator: Literal["eq", "ne", "gt", "gte", "lt", "lte", "in"]
     value: JsonValue
     match_route: Identifier
@@ -47,6 +48,10 @@ class ConditionConfig(StrictModel):
 
 class JoinConfig(StrictModel):
     policy: Literal["all_success"] = "all_success"
+
+
+class AnalysisConfig(StrictModel):
+    instruction: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
 
 @dataclass(frozen=True)
@@ -62,8 +67,9 @@ NODE_TYPES = {
     entry.name: entry for entry in (
         NodeType("instrument_task", 1, InstrumentConfig, "device", frozenset({"simulator", "kafka_gateway"})),
         NodeType("data_upload", 1, UploadConfig, "device", frozenset({"simulator", "kafka_gateway"})),
-        NodeType("data_parse", 1, ParseConfig, "compute", frozenset({"manage_db"})),
-        NodeType("model_inference", 1, ModelConfig, "compute", frozenset({"mat_model"})),
+        NodeType("data_collect", 1, CollectConfig, "device", frozenset({"simulator", "kafka_gateway"})),
+        NodeType("data_parse", 1, ParseConfig, "compute", frozenset({"manage_db", "kafka_gateway"})),
+        NodeType("inference_analysis", 1, AnalysisConfig, None, frozenset()),
         NodeType("condition", 1, ConditionConfig, None, frozenset()),
         NodeType("join", 1, JoinConfig, None, frozenset()),
         NodeType("manual_approval", 1, EmptyConfig, None, frozenset()),
@@ -81,13 +87,27 @@ def validate_node_type(node: NodeDefinition) -> NodeType:
         config = entry.config_schema.model_validate(node.config)
     except ConfigError as exc:
         raise ValueError(f"invalid config for {node.id}: {exc.error_count()} error(s)") from exc
-    if isinstance(config, ModelConfig) and config.model_version == "unconfigured":
-        raise ValueError(f"config for {node.id} needs a pinned model version")
     if isinstance(config, ConditionConfig):
         if config.match_route == config.default_route:
             raise ValueError(f"config routes for {node.id} must differ")
         if config.operator == "in" and not isinstance(config.value, list):
             raise ValueError(f"config 'in' operator for {node.id} requires a list")
+        if config.value_path:
+            thresholds = config.value if config.operator == "in" else [config.value]
+            if not thresholds or any(type(item) not in (int, float) for item in thresholds):
+                raise ValueError(f"条件节点 {node.id} 的指标阈值必须为数字")
+    if isinstance(config, CollectConfig):
+        if (len(node.inputs) != 1 or len(node.outputs) != 1 or
+                any(not port.required or port.use_default for port in node.inputs.values()) or
+                any(not port.required for port in node.outputs.values())):
+            raise ValueError(f"collector {node.id} requires one required experiment input and one required package output")
+    if isinstance(config, AnalysisConfig):
+        if not any(port.required for port in node.inputs.values()):
+            raise ValueError(f"analysis {node.id} requires at least one required data input")
+        result = node.outputs.get("result")
+        if (set(node.outputs) != {"result"} or not result.required
+                or not isinstance(result.json_schema, dict) or result.json_schema.get("type") != "object"):
+            raise ValueError(f"analysis {node.id} requires one required result object output")
     if entry.executor_kind is None:
         if node.executor is not None:
             raise ValueError(f"internal node {node.id} must not have an executor")
@@ -96,6 +116,8 @@ def validate_node_type(node: NodeDefinition) -> NodeType:
             raise ValueError(f"node {node.id} needs a {entry.executor_kind} executor")
         if node.executor.adapter_id not in entry.adapter_ids:
             raise ValueError(f"unregistered adapter for {node.id}")
+        if isinstance(config, ParseConfig) and node.executor.adapter_id != {"manage_db": "manage_db", "ellipsometer": "kafka_gateway"}[config.parser_id]:
+            raise ValueError(f"parser {node.id} requires its configured adapter")
     return entry
 
 
